@@ -9,6 +9,7 @@ import { UserEntity } from '../../users/entities/user.entity';
 import { Service } from '../../services/entities/service.entity';
 import { Profession } from '../../categories/profession/entities/profession.entity';
 import { EmailModule } from '../email/email.module';
+import {ProviderEarningModule} from "../../payouts/provider-earnings/provider-earnings.module";
 
 @Module({
   imports: [
@@ -16,6 +17,7 @@ import { EmailModule } from '../email/email.module';
     ServiceModule,
     PaymentModule,
     EmailModule,
+    ProviderEarningModule,
     TypeOrmModule.forFeature([UserEntity, Service, Profession]),
   ],
   providers: [StripeService],

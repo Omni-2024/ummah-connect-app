@@ -60,3 +60,14 @@ export declare abstract class AbstractUserEntity extends AbstractBaseEntity {
   otpExpires: Date;
   bestSellerExpires?: Date;
 }
+
+export enum PayoutMethod {
+  WISE = 'WISE',
+}
+
+export enum PayoutStatus {
+  PENDING = 'PENDING',
+  ACTIVE = 'ACTIVE',
+  FAILED = 'FAILED',
+  DISABLED = 'DISABLED',
+}

@@ -15,7 +15,7 @@ export abstract class AbstractBaseEntity {
 
   @Exclude()
   @IsDateString()
-  deletedAt: Date;
+  deletedAt: Date | null;
 
   @Exclude()
   @IsNumber()

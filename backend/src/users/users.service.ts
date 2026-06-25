@@ -250,12 +250,12 @@ export class UsersService {
     }
 
     if (role === UserRole.BUSINESS_ADMIN && !user.stripeConnectAccountId) {
-      const { stripeConnectAccountId } =
-        await this.stripeService.createConnectedAccount(user.id);
-
-      if (stripeConnectAccountId) {
-        user.stripeConnectAccountId = stripeConnectAccountId;
-      }
+      // const { stripeConnectAccountId } =
+      //   await this.stripeService.createConnectedAccount(user.id);
+      //
+      // if (stripeConnectAccountId) {
+      //   user.stripeConnectAccountId = stripeConnectAccountId;
+      // }
     }
 
     user.role = role;

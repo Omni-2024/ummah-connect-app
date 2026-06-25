@@ -18,6 +18,9 @@ import { QuestionModule } from './faqs/faq.module';
 import { PaymentModule } from './payment/payment.module';
 import { StripeModule } from './common/stripe/stripe.module';
 import { EnrollmentModule } from './enrollments/enrollment.module';
+import {ProviderPayoutModule} from "./payouts/provider-payouts/payout.module";
+import {ProviderEarningModule} from "./payouts/provider-earnings/provider-earnings.module";
+import {WiseModule} from "./common/wise/wise.module";
 
 @Module({
   imports: [
@@ -52,7 +55,10 @@ import { EnrollmentModule } from './enrollments/enrollment.module';
     QuestionModule,
     PaymentModule,
     StripeModule,
-    EnrollmentModule
+    EnrollmentModule,
+    WiseModule,
+    ProviderPayoutModule,
+    ProviderEarningModule
   ],
 })
 export class AppModule {}

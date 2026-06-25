@@ -11,7 +11,7 @@ import {
 } from 'typeorm';
 import * as bcrypt from 'bcrypt';
 import { Exclude } from 'class-transformer';
-import { AbstractUserEntity, Gender, SigninMethod, UserRole } from './abstract.user.entity';
+import {AbstractUserEntity, Gender, PayoutMethod, PayoutStatus, SigninMethod, UserRole} from './abstract.user.entity';
 
 @Entity('user')
 export class UserEntity extends BaseEntity implements AbstractUserEntity {
@@ -174,4 +174,57 @@ export class UserEntity extends BaseEntity implements AbstractUserEntity {
     nullable: true,
   })
   averageReviewScore: number;
+
+  @Column({
+    name: 'payout_method',
+    type: 'enum',
+    enum: PayoutMethod,
+    nullable: true,
+    default: null,
+  })
+  payoutMethod: PayoutMethod;
+
+  @Column({
+    name: 'wise_recipient_id',
+    nullable: true,
+    default: null,
+  })
+  wiseRecipientId: string;
+
+  @Column({
+    name: 'payout_currency',
+    nullable: true,
+    default: null,
+  })
+  payoutCurrency: string; // example: EGP
+
+  @Column({
+    name: 'payout_country',
+    nullable: true,
+    default: null,
+  })
+  payoutCountry: string; // example: EG
+
+  @Column({
+    name: 'payout_status',
+    type: 'enum',
+    enum: PayoutStatus,
+    nullable: true,
+    default: null,
+  })
+  payoutStatus: PayoutStatus;
+
+  @Column({
+    name: 'iban_masked',
+    nullable: true,
+    default: null,
+  })
+  ibanMasked: string;
+
+  @Column({
+    name: 'payout_failure_reason',
+    nullable: true,
+    default: null,
+  })
+  payoutFailureReason: string;
 }

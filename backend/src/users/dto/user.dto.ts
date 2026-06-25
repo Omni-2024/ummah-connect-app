@@ -1,6 +1,6 @@
 import {
   IsArray,
-  IsBoolean,
+  IsBoolean, IsEnum,
   IsInt,
   IsNumber,
   IsOptional,
@@ -8,7 +8,7 @@ import {
 } from 'class-validator';
 import { PartialType } from '@nestjs/mapped-types';
 import { CreateServiceDto } from '../../services/dto/service.dto';
-import { Gender } from '../entities/abstract.user.entity';
+import {Gender, PayoutMethod, PayoutStatus} from '../entities/abstract.user.entity';
 
 export class PaginatedRequestDto {
   limit?: number;
@@ -83,6 +83,34 @@ export class UpdateUserDto {
   @IsOptional()
   @IsNumber({ maxDecimalPlaces: 2 })
   averageReviewScore?: number;
+
+  @IsOptional()
+  @IsEnum(PayoutMethod)
+  payoutMethod?: PayoutMethod;
+
+  @IsOptional()
+  @IsString()
+  wiseRecipientId?: string;
+
+  @IsOptional()
+  @IsString()
+  payoutCurrency?: string;
+
+  @IsOptional()
+  @IsString()
+  payoutCountry?: string;
+
+  @IsOptional()
+  @IsEnum(PayoutStatus)
+  payoutStatus?: PayoutStatus;
+
+  @IsOptional()
+  @IsString()
+  ibanMasked?: string;
+
+  @IsOptional()
+  @IsString()
+  payoutFailureReason?: string;
 }
 
 export class CreatePaymentDto {
