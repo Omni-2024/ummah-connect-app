@@ -91,11 +91,11 @@ export class StripeController {
     return await this.stripeService.stripeV2Webhook({ rawBody, signature });
   }
 
-  // TEMPORARY: delete after testing
+  // TEMPORARY TEST ENDPOINT - delete before deploying.
+  // Public so you can curl it locally; the service refuses to run in production.
   @Post('test-run-payouts')
   @Public()
   async testRunPayouts() {
-    await this.stripeService.runProviderPayouts();
-    return { status: 'done' };
+    return await this.stripeService.runProviderPayoutsManually();
   }
 }

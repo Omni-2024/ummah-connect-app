@@ -47,6 +47,7 @@ export class StripeService {
   private readonly v2WebhookSecret?: string;
   private readonly connectCountries: Set<string>;
   private readonly recipientCountries: Set<string>;
+  private readonly localRailCountries: Set<string>;
   private payoutJobRunning = false;
 
   constructor(
@@ -93,6 +94,11 @@ export class StripeService {
     this.recipientCountries = this.parseCountryList(
       this.configService.get<string>('RECIPIENT_COUNTRIES', 'EG'),
     );
+    // Countries where Stripe lists the payout method as "Local bank method".
+    // Everything else uses the swift capability (Egypt, Sri Lanka, ...).
+    this.localRailCountries = this.parseCountryList(
+      this.configService.get<string>('LOCAL_RAIL_COUNTRIES', ''),
+    );
   }
 
   // ---------------------------------------------------------------------------
@@ -122,15 +128,22 @@ export class StripeService {
    * existing route; new providers are routed by country.
    */
   getProviderPayoutType(provider: any): PayoutType {
-    console.log("-------------",provider);
     if (provider.stripeConnectAccountId) return 'connect';
     if (provider.stripeRecipientAccountId) return 'global_payouts';
 
     const iso = this.toIso(provider.country);
-    console.log("+++++++++++",iso);
     if (this.connectCountries.has(iso)) return 'connect';
     if (this.recipientCountries.has(iso)) return 'global_payouts';
     return 'unsupported';
+  }
+
+  /**
+   * Stripe's recipient capability for a country.
+   * "Wire" payout-method countries (Egypt, Sri Lanka, ...) use the `swift` capability;
+   * "Local bank method" countries use `local`.
+   */
+  private recipientCapability(iso: string): 'swift' | 'local' {
+    return this.localRailCountries.has(iso) ? 'local' : 'swift';
   }
 
   /** Minimal wrapper for Stripe's v2 REST API (Global Payouts). */
@@ -244,6 +257,9 @@ export class StripeService {
   /** Global Payouts recipient (v2 Account with recipient configuration). */
   private async createRecipientAccount(provider: any) {
     if (!provider.stripeRecipientAccountId) {
+      const iso = this.toIso(provider.country);
+      const cap = this.recipientCapability(iso);
+
       const account = await this.stripeV2<{ id: string }>(
         'POST',
         '/v2/core/accounts',
@@ -251,12 +267,12 @@ export class StripeService {
           contact_email: provider.email,
           display_name: provider.name,
           identity: {
-            country: this.toIso(provider.country).toLowerCase(),
+            country: iso.toLowerCase(),
             entity_type: 'individual',
           },
           configuration: {
             recipient: {
-              capabilities: { bank_accounts: { swift: { requested: true } } },
+              capabilities: { bank_accounts: { [cap]: { requested: true } } },
             },
           },
           include: ['identity', 'configuration.recipient', 'requirements'],
@@ -295,7 +311,6 @@ export class StripeService {
           use_case: {
             type: 'account_onboarding',
             account_onboarding: {
-              // configurations: ['recipient'],
               return_url: `${this.baseUrl}/dashboard/payments/onboarding/complete`,
               refresh_url: `${this.baseUrl}/dashboard/payments/onboarding/refresh`,
             },
@@ -343,6 +358,7 @@ export class StripeService {
       }
       const { ready } = await this.getRecipientStatus(
         provider.stripeRecipientAccountId,
+        this.toIso(provider.country),
       );
       return {
         payoutType: type,
@@ -374,14 +390,16 @@ export class StripeService {
 
   private async getRecipientStatus(
     recipientAccountId: string,
+    iso: string,
   ): Promise<{ ready: boolean }> {
     const acct: any = await this.stripeV2(
       'GET',
       `/v2/core/accounts/${recipientAccountId}?include[0]=configuration.recipient`,
     );
+    const cap = this.recipientCapability(iso);
     // Verify this path against a real sandbox response and adjust if needed.
     const status =
-      acct?.configuration?.recipient?.capabilities?.bank_accounts?.swift
+      acct?.configuration?.recipient?.capabilities?.bank_accounts?.[cap]
         ?.status;
     return { ready: status === 'active' };
   }
@@ -797,7 +815,7 @@ export class StripeService {
           platform_fee_amount: platformFeeAmount,
           // Global Payouts providers are paid later by the payout job
           ...(metadata?.payout_type === 'global_payouts'
-            ? { providerTransferStatus: 'pending_payout' }
+            ? { providerTransferStatus: 'pending_payout' as const }
             : {}),
         };
 
@@ -889,9 +907,8 @@ export class StripeService {
 
   // ---------------------------------------------------------------------------
   // Webhooks (v2: Global Payouts results)
-  // Create an event destination for v2 (thin) events in the Stripe dashboard and
-  // point it at POST /stripe/webhook-v2. Requires a recent `stripe` npm version
-  // (parseThinEvent). Verify the exact event names in the dashboard.
+  // Locally: stripe listen --thin-events "*" --forward-thin-to http://localhost:3035/api/stripe/webhook-v2
+  // Deployed: create a thin-event destination in the Stripe dashboard.
   // ---------------------------------------------------------------------------
 
   async stripeV2Webhook({
@@ -907,9 +924,20 @@ export class StripeService {
       );
     }
 
+    // Newer SDKs name this parseEventNotification, older ones parseThinEvent.
+    const parse =
+      (this.stripe as any).parseEventNotification ??
+      (this.stripe as any).parseThinEvent;
+    if (!parse) {
+      throw new BadRequestException(
+        'Installed stripe package cannot parse thin events. Please upgrade it.',
+      );
+    }
+
     let event: any;
     try {
-      event = (this.stripe as any).parseThinEvent(
+      event = parse.call(
+        this.stripe,
         rawBody as Buffer,
         signature,
         this.v2WebhookSecret,
@@ -959,6 +987,15 @@ export class StripeService {
   // ENABLE_PAYOUT_CRON=true on ONE instance only, to avoid double payouts.
   // ---------------------------------------------------------------------------
 
+  /** Manual trigger for testing. Refuses to run in production. */
+  async runProviderPayoutsManually() {
+    if (process.env.NODE_ENV === 'production') {
+      throw new BadRequestException('Not available in production');
+    }
+    await this.runProviderPayouts();
+    return { status: 'done' };
+  }
+
   @Cron('0 9 * * 1') // every Monday 09:00 server time
   async runProviderPayouts() {
     if (this.configService.get<string>('ENABLE_PAYOUT_CRON') !== 'true') return;
@@ -974,9 +1011,9 @@ export class StripeService {
         this.configService.get('MIN_PAYOUT_CENTS', 20000),
       );
       const payoutFee = Number(this.configService.get('PAYOUT_FEE_CENTS', 0));
-
       const holdDays = Number(this.configService.get('PAYOUT_HOLD_DAYS', 7));
-      // Rows: { id, serviceId, provider_amount } for completed orders awaiting payout
+
+      // Rows: { id, serviceId, provider_amount } for payments awaiting payout
       const pending =
         await this.paymentService.findPendingProviderPayouts(holdDays);
 
@@ -1008,6 +1045,7 @@ export class StripeService {
 
           const { ready } = await this.getRecipientStatus(
             provider.stripeRecipientAccountId,
+            this.toIso(provider.country),
           );
           if (!ready) continue;
 
@@ -1032,13 +1070,26 @@ export class StripeService {
               '/v2/money_management/payout_intents',
               {
                 from: { financial_account: financialAccount, currency },
-                to: { recipient: provider.stripeRecipientAccountId },
+                to: {
+                  recipient: provider.stripeRecipientAccountId,
+                  // Cross-border wire countries must use the swift network explicitly,
+                  // otherwise Stripe looks for a capability that doesn't exist.
+                  ...(this.recipientCapability(this.toIso(provider.country)) ===
+                  'swift'
+                    ? {
+                        payout_method_options: {
+                          bank_account: { preferred_networks: ['swift'] },
+                        },
+                      }
+                    : {}),
+                },
                 amount: { value: net, currency },
                 description: `Ummah Connect earnings ${batchId}`,
               },
               batchId,
             );
 
+            // UK cross-border payouts require confirmation
             if (
               intent.status === 'requires_action' &&
               intent.next_action?.type === 'confirm'
