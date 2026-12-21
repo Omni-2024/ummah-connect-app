@@ -3,7 +3,7 @@ import { CreateReviewDto } from '../../review/dto/review.dto';
 import { PartialType } from '@nestjs/mapped-types';
 import { Column } from 'typeorm';
 
-export declare class CreatePaymentDto {
+export  class CreatePaymentDto {
   userId?: string;
   serviceId?: string;
   serviceName?: string;
@@ -15,7 +15,16 @@ export declare class CreatePaymentDto {
   amount: number;
   chargeId: string;
 }
-export declare class GetPaymentResponseDto {
+
+export type ProviderTransferStatus =
+  | 'pending'            // Connect: waiting for Stripe's automatic transfer
+  | 'transferred'        // Connect: transfer done
+  | 'pending_payout'     // Global Payouts: waiting for the weekly payout job
+  | 'payout_processing'  // Global Payouts: batch created, payout sent to Stripe
+  | 'paid'               // Global Payouts: Stripe confirmed the payout
+  | 'payout_failed';     // Global Payouts: payout failed, needs attention
+
+export  class GetPaymentResponseDto {
   userId?: string;
   serviceId?: string;
   serviceName?: string;
@@ -32,7 +41,7 @@ export declare class GetPaymentResponseDto {
   provider_amount?: number;
   platform_fee_amount?: number;
   stripeTransferId: string;
-  providerTransferStatus: 'pending' | 'transferred';
+  providerTransferStatus: ProviderTransferStatus;
   providerTransferredAt: Date;
 }
 

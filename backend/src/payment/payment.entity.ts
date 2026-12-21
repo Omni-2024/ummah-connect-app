@@ -7,6 +7,7 @@ import {
   PrimaryGeneratedColumn,
   UpdateDateColumn,
 } from 'typeorm';
+import * as paymentDto from './dto/payment.dto';
 
 @Entity('payment')
 export class PaymentEntity extends BaseEntity {
@@ -43,8 +44,19 @@ export class PaymentEntity extends BaseEntity {
   @Column({ nullable: true })
   stripeTransferId: string;
 
-  @Column({ type: 'varchar', default: 'pending' })
-  providerTransferStatus: 'pending' | 'transferred';
+  @Column({
+    type: 'enum',
+    enum: [
+      'pending',
+      'transferred',
+      'pending_payout',
+      'payout_processing',
+      'paid',
+      'payout_failed',
+    ],
+    default: 'pending',
+  })
+  providerTransferStatus: paymentDto.ProviderTransferStatus;
 
   @Column({ type: 'timestamptz', nullable: true })
   providerTransferredAt: Date;
@@ -73,4 +85,9 @@ export class PaymentEntity extends BaseEntity {
   @Column({ default: false })
   paidToProvider?: boolean;
 
+  @Column({ type: 'varchar', nullable: true })
+  payoutBatchId?: string;
+
+  @Column({ type: 'varchar', nullable: true })
+  stripePayoutIntentId?: string;
 }

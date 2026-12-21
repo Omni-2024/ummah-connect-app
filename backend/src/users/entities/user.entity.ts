@@ -59,7 +59,7 @@ export class UserEntity extends BaseEntity implements AbstractUserEntity {
   @Column({ type: 'enum', enum: UserRole, default: UserRole.USER })
   role: UserRole;
 
-  @Column({ type: 'enum', enum: Gender, default: Gender.MALE})
+  @Column({ type: 'enum', enum: Gender, default: Gender.MALE })
   gender: Gender;
 
   @Exclude({ toPlainOnly: true })
@@ -69,7 +69,7 @@ export class UserEntity extends BaseEntity implements AbstractUserEntity {
   @Column({ default: true })
   active: boolean;
 
-  @Column({name: 'same_gender_allow', default: false })
+  @Column({ name: 'same_gender_allow', default: false })
   sameGenderAllow: boolean;
 
   @Column({ default: false })
@@ -77,6 +77,9 @@ export class UserEntity extends BaseEntity implements AbstractUserEntity {
 
   @Column({ name: 'stripe_connect_acc_id', nullable: true, default: null })
   stripeConnectAccountId: string;
+
+  @Column({ name: 'stripe_recipient_acc_id', nullable: true, default: null })
+  stripeRecipientAccountId: string;
 
   @Column({ name: 'stripe_id', nullable: true, default: null })
   stripeId: string;

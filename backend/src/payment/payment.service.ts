@@ -8,24 +8,20 @@ import {
   PaymentStatsQueryDto,
   ScopeType,
 } from './dto/payment-stats.dto';
-import { UpsertPaymentDto } from './dto/payment.dto';
+import { ProviderTransferStatus, UpsertPaymentDto } from './dto/payment.dto';
 
 
 
 @Injectable()
 export class PaymentService {
-  constructor(private readonly paymentRepo: PaymentRepository) { }
+  constructor(private readonly paymentRepo: PaymentRepository) {}
 
-  async createPayment(
-    createPaymentDto: CreatePaymentDto,
-  ){
-      const payment = await this.paymentRepo.createPayment(createPaymentDto);
-      return { status: HttpStatus.CREATED, data: payment };
+  async createPayment(createPaymentDto: CreatePaymentDto) {
+    const payment = await this.paymentRepo.createPayment(createPaymentDto);
+    return { status: HttpStatus.CREATED, data: payment };
   }
 
-  async getPaymentById(
-    id: string,
-  ){
+  async getPaymentById(id: string) {
     const payment = await this.paymentRepo.getPaymentById(id);
     if (!payment) {
       return { status: HttpStatus.NOT_FOUND };
@@ -33,9 +29,7 @@ export class PaymentService {
     return { status: HttpStatus.OK, data: payment };
   }
 
-  async updatePayment(
-    updatePaymentDto: UpdatePaymentDto,
-  ){
+  async updatePayment(updatePaymentDto: UpdatePaymentDto) {
     const payment = await this.paymentRepo.getPaymentByPaymentIntend(
       updatePaymentDto.id,
     );
@@ -88,14 +82,7 @@ export class PaymentService {
   //   return { status: HttpStatus.OK, data: payments };
   // }
 
-
-  async getAllPayments({
-                                 limit,
-                                 offset,
-                               }: {
-    limit?: number;
-    offset?: number;
-  }) {
+  async getAllPayments({ limit, offset }: { limit?: number; offset?: number }) {
     try {
       let payments, total;
 
@@ -113,15 +100,15 @@ export class PaymentService {
         total
       ) {
         return {
-           data: payments, meta: { total, limit, offset } ,
+          data: payments,
+          meta: { total, limit, offset },
         };
       }
-      throw new NotFoundException("payment not found")
+      throw new NotFoundException('payment not found');
     } catch (e) {
       return { status: HttpStatus.INTERNAL_SERVER_ERROR, error: e.message };
     }
   }
-
 
   async getAllPaymentsByUserId({
     limit,
@@ -153,38 +140,33 @@ export class PaymentService {
           data: { data: payments, meta: { total, limit, offset } },
         };
       }
-      throw new NotFoundException("payment not found")
+      throw new NotFoundException('payment not found');
     } catch (e) {
       return { status: HttpStatus.INTERNAL_SERVER_ERROR, error: e.message };
     }
   }
 
   // Service method to get all payments by courseId
-  async getAllPaymentsByServiceId(
-    serviceId: string,
-  ) {
+  async getAllPaymentsByServiceId(serviceId: string) {
     const payments = await this.paymentRepo.findAllByServiceId(serviceId);
     if (!payments || payments.length === 0) {
-      throw new NotFoundException("payment not found")
+      throw new NotFoundException('payment not found');
     }
 
-    return   payments ;
+    return payments;
   }
 
   // Service method to get all payments by courseId
-  async getAllPaymentsByServiceIdAndUserId(
-    serviceId: string,
-    userId: string,
-  ) {
+  async getAllPaymentsByServiceIdAndUserId(serviceId: string, userId: string) {
     const payments = await this.paymentRepo.findOneByServiceIdAndUserId(
       serviceId,
       userId,
     );
     if (!payments) {
-      throw new NotFoundException("payment not found")
+      throw new NotFoundException('payment not found');
     }
 
-    return payments ;
+    return payments;
   }
 
   // TODO: remove this method later
@@ -211,11 +193,10 @@ export class PaymentService {
   //   }
   // }
 
-  async upsertPayment(
-    updatePaymentDto: UpsertPaymentDto,
-  ) {
+  async upsertPayment(updatePaymentDto: UpsertPaymentDto) {
     try {
-      const updatedPayment = await this.paymentRepo.upsertPayment(updatePaymentDto);
+      const updatedPayment =
+        await this.paymentRepo.upsertPayment(updatePaymentDto);
       //
       if (!updatedPayment) {
         return { status: HttpStatus.NOT_FOUND };
@@ -233,10 +214,19 @@ export class PaymentService {
     const topLimit = q.topLimit ?? 5;
 
     const current = await this.paymentRepo.aggregateStats({
-      start, end, groupBy: q.groupBy, topLimit, scope: { mode: 'GLOBAL' },
+      start,
+      end,
+      groupBy: q.groupBy,
+      topLimit,
+      scope: { mode: 'GLOBAL' },
     });
 
-    const previous = await this.previousPeriod({ start, end, topLimit, scope: { mode: 'GLOBAL' } });
+    const previous = await this.previousPeriod({
+      start,
+      end,
+      topLimit,
+      scope: { mode: 'GLOBAL' },
+    });
 
     return {
       data: this.compose(q, start, end, current, previous),
@@ -248,11 +238,18 @@ export class PaymentService {
     const topLimit = q.topLimit ?? 5;
 
     const current = await this.paymentRepo.aggregateStats({
-      start, end, groupBy: q.groupBy, topLimit, scope: { mode: 'PROVIDER', providerId },
+      start,
+      end,
+      groupBy: q.groupBy,
+      topLimit,
+      scope: { mode: 'PROVIDER', providerId },
     });
 
     const previous = await this.previousPeriod({
-      start, end, topLimit, scope: { mode: 'PROVIDER', providerId },
+      start,
+      end,
+      topLimit,
+      scope: { mode: 'PROVIDER', providerId },
     });
 
     return {
@@ -260,7 +257,12 @@ export class PaymentService {
     };
   }
 
-  private async previousPeriod(args: { start: string; end: string; topLimit: number; scope: any }) {
+  private async previousPeriod(args: {
+    start: string;
+    end: string;
+    topLimit: number;
+    scope: any;
+  }) {
     const { start, end, topLimit, scope } = args;
     const delta = new Date(end).getTime() - new Date(start).getTime();
     const prevStart = new Date(new Date(start).getTime() - delta).toISOString();
@@ -274,11 +276,17 @@ export class PaymentService {
     });
   }
 
-  private resolveRange(q: PaymentStatsQueryDto): { start: string; end: string } {
+  private resolveRange(q: PaymentStatsQueryDto): {
+    start: string;
+    end: string;
+  } {
     const now = dayjs();
     switch (q.scope) {
       case ScopeType.ALL:
-        return { start: '1970-01-01T00:00:00.000Z', end: now.add(1, 'minute').toISOString() };
+        return {
+          start: '1970-01-01T00:00:00.000Z',
+          end: now.add(1, 'minute').toISOString(),
+        };
       case ScopeType.LAST_WEEK: {
         const end = now.endOf('day');
         const start = end.subtract(7, 'day').add(1, 'second');
@@ -292,7 +300,9 @@ export class PaymentService {
       case ScopeType.MONTH: {
         const year = q.year ?? now.year();
         const month = q.month ?? now.month() + 1;
-        const start = dayjs(`${year}-${String(month).padStart(2, '0')}-01`).startOf('month');
+        const start = dayjs(
+          `${year}-${String(month).padStart(2, '0')}-01`,
+        ).startOf('month');
         const end = start.endOf('month');
         return { start: start.toISOString(), end: end.toISOString() };
       }
@@ -320,15 +330,48 @@ export class PaymentService {
       filters: { scope: q.scope, start, end, groupBy: q.groupBy },
       totals: current.totals,
       growth: {
-        usersPct: pct(previous.totals.registeredUsers, current.totals.registeredUsers),
-        providersPct: pct(previous.totals.registeredProviders, current.totals.registeredProviders),
-        paymentsPct: pct(previous.totals.paymentsCount, current.totals.paymentsCount),
+        usersPct: pct(
+          previous.totals.registeredUsers,
+          current.totals.registeredUsers,
+        ),
+        providersPct: pct(
+          previous.totals.registeredProviders,
+          current.totals.registeredProviders,
+        ),
+        paymentsPct: pct(
+          previous.totals.paymentsCount,
+          current.totals.paymentsCount,
+        ),
         revenuePct: pct(previous.totals.revenue, current.totals.revenue),
       },
       topServices: current.topServices,
       topProviders: current.topProviders,
       series: q.groupBy === GroupByType.NONE ? undefined : current.series,
     };
+  }
+
+  async findPendingProviderPayouts(holdDays = 7) {
+    const heldBefore = dayjs().subtract(holdDays, 'day').toDate();
+    return this.paymentRepo.findPendingProviderPayouts(heldBefore);
+  }
+
+  markBatch(ids: string[], batchId: string, status: ProviderTransferStatus) {
+    return this.paymentRepo.markBatch(ids, batchId, status);
+  }
+
+  markBatchByBatchId(batchId: string, status: ProviderTransferStatus) {
+    return this.paymentRepo.markBatchByBatchId(batchId, status);
+  }
+
+  setBatchPayout(batchId: string, payoutIntentId: string) {
+    return this.paymentRepo.setBatchPayout(batchId, payoutIntentId);
+  }
+
+  markBatchByPayoutIntent(
+    payoutIntentId: string,
+    status: ProviderTransferStatus,
+  ) {
+    return this.paymentRepo.markBatchByPayoutIntent(payoutIntentId, status);
   }
 }
 

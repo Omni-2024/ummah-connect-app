@@ -249,12 +249,25 @@ export class UsersService {
       };
     }
 
-    if (role === UserRole.BUSINESS_ADMIN && !user.stripeConnectAccountId) {
-      const { stripeConnectAccountId } =
-        await this.stripeService.createConnectedAccount(user.id);
+    if (
+      role === UserRole.BUSINESS_ADMIN &&
+      !user.stripeConnectAccountId &&
+      !user.stripeRecipientAccountId
+    ) {
+      try {
+        const result: any = await this.stripeService.createConnectedAccount(
+          user.id,
+        );
 
-      if (stripeConnectAccountId) {
-        user.stripeConnectAccountId = stripeConnectAccountId;
+        if (result.payoutType === 'connect') {
+          user.stripeConnectAccountId = result.stripeConnectAccountId;
+        } else if (result.payoutType === 'global_payouts') {
+          user.stripeRecipientAccountId = result.recipientAccountId;
+        }
+      } catch (e) {
+        // Role change still goes through. Provider sees "payouts not available yet"
+        // and can set up payouts later from the dashboard.
+        console.error('Payout account setup failed for', user.id, e.message);
       }
     }
 

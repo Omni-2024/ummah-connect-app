@@ -3,11 +3,12 @@ import {
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 
-import { Repository } from 'typeorm';
 import { PaymentEntity } from './payment.entity';
 import { Service } from '../services/entities/service.entity';
 import { UserEntity } from '../users/entities/user.entity';
 import { UserRole } from '../users/entities/abstract.user.entity';
+import { In, IsNull, LessThanOrEqual, Not, Repository } from 'typeorm';
+import { ProviderTransferStatus } from './dto/payment.dto';
 
 export type AggregateArgs = {
   start: string;
@@ -290,6 +291,69 @@ export class PaymentRepository {
     }
 
     return { totals, topServices, topProviders, series };
+  }
+
+  /** Succeeded payments for Global Payouts providers that are past the hold period. */
+  async findPendingProviderPayouts(heldBefore: Date): Promise<PaymentEntity[]> {
+    return this.paymentRepository.find({
+      where: {
+        providerTransferStatus: 'pending_payout',
+        status: 'succeeded',
+        provider_amount: Not(IsNull()),
+        createdAt: LessThanOrEqual(heldBefore),
+      },
+      select: ['id', 'serviceId', 'provider_amount'],
+    });
+  }
+
+  /** Claims rows for a batch. Only rows still 'pending_payout' are claimed, so two runs can't take the same payment. */
+  async markBatch(
+    ids: string[],
+    batchId: string,
+    status: ProviderTransferStatus,
+  ): Promise<number> {
+    if (!ids.length) return 0;
+    const result = await this.paymentRepository.update(
+      { id: In(ids), providerTransferStatus: 'pending_payout' },
+      { providerTransferStatus: status, payoutBatchId: batchId },
+    );
+    return result.affected ?? 0;
+  }
+
+  async markBatchByBatchId(
+    batchId: string,
+    status: ProviderTransferStatus,
+  ): Promise<void> {
+    await this.paymentRepository.update(
+      { payoutBatchId: batchId },
+      {
+        providerTransferStatus: status,
+        // releasing a batch for retry clears its batch id
+        ...(status === 'pending_payout' ? { payoutBatchId: null as any } : {}),
+      },
+    );
+  }
+
+  async setBatchPayout(batchId: string, payoutIntentId: string): Promise<void> {
+    await this.paymentRepository.update(
+      { payoutBatchId: batchId },
+      { stripePayoutIntentId: payoutIntentId },
+    );
+  }
+
+  async markBatchByPayoutIntent(
+    payoutIntentId: string,
+    status: ProviderTransferStatus,
+  ): Promise<void> {
+    await this.paymentRepository.update(
+      { stripePayoutIntentId: payoutIntentId },
+      {
+        providerTransferStatus: status,
+        ...(status === 'paid'
+          ? { paidToProvider: true, providerTransferredAt: new Date() }
+          : {}),
+      },
+    );
   }
 }
 
