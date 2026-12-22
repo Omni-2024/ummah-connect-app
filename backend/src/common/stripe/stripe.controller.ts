@@ -14,6 +14,11 @@ import { Roles } from '../../auth/decorator/role.decorator';
 import { UserRole } from '../../users/entities/abstract.user.entity';
 import { CreateCheckoutDto, CreateCustomerDto } from './dto/strip.dto';
 
+// Platform admin role(s) allowed to refund. Do NOT use BUSINESS_ADMIN: that is the
+// provider role, and providers must not be able to refund payments.
+// Replace UserRole.ADMIN with the role your admin panel uses.
+const REFUND_ROLES = [UserRole.ADMIN];
+
 @Controller('stripe')
 export class StripeController {
   constructor(private readonly stripeService: StripeService) {}
@@ -70,6 +75,14 @@ export class StripeController {
     return await this.stripeService.createPaymentIntent(createPaymentIntentDto);
   }
 
+  // Admin refund / cancel, full or partial, for both payout routes.
+  // Body: { paymentId: string, amount?: number }  (amount in cents; omit for a full refund)
+  @Roles(REFUND_ROLES)
+  @Post('admin/refund')
+  async adminRefund(@Body() body: { paymentId: string; amount?: number }) {
+    return await this.stripeService.adminRefund(body.paymentId, body.amount);
+  }
+
   @Post('webhook')
   @Public()
   async stripeWebhook(
@@ -80,7 +93,7 @@ export class StripeController {
     return await this.stripeService.stripeWebhook({ rawBody, signature });
   }
 
-  // Global Payouts (v2 thin events): payout posted / failed
+  // Global Payouts (v2 thin events): payout posted / failed / cancelled
   @Post('webhook-v2')
   @Public()
   async stripeV2Webhook(
@@ -92,7 +105,7 @@ export class StripeController {
   }
 
   // TEMPORARY TEST ENDPOINT - delete before deploying.
-  // Public so you can curl it locally; the service refuses to run in production.
+  // Runs the Connect release job and the Global Payouts job once. Refuses to run in production.
   @Post('test-run-payouts')
   @Public()
   async testRunPayouts() {

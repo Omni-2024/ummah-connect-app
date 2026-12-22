@@ -1,6 +1,4 @@
-import {
-  Injectable,
-} from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 
 import { PaymentEntity } from './payment.entity';
@@ -15,9 +13,7 @@ export type AggregateArgs = {
   end: string;
   groupBy: 'none' | 'day' | 'week' | 'month';
   topLimit: number;
-  scope:
-    | { mode: 'GLOBAL' }
-    | { mode: 'PROVIDER'; providerId: string };
+  scope: { mode: 'GLOBAL' } | { mode: 'PROVIDER'; providerId: string };
 };
 
 export type AggregateReturn = {
@@ -27,11 +23,15 @@ export type AggregateReturn = {
     registeredUsers: number;
     registeredProviders: number;
   };
-  topServices: Array<{ serviceId: string; serviceName: string | null; orders: number; revenue: number }>;
+  topServices: Array<{
+    serviceId: string;
+    serviceName: string | null;
+    orders: number;
+    revenue: number;
+  }>;
   topProviders: Array<{ providerId: string; orders: number; revenue: number }>;
   series: Array<{ period: string; revenue: number; paymentsCount: number }>;
 };
-
 
 @Injectable()
 export class PaymentRepository {
@@ -293,7 +293,14 @@ export class PaymentRepository {
     return { totals, topServices, topProviders, series };
   }
 
-  /** Succeeded payments for Global Payouts providers that are past the hold period. */
+  // ---------------------------------------------------------------------------
+  // Hold + release
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Held payments (Connect and Global Payouts providers) that are past the hold
+   * period. chargeId is needed by the Connect release job (source_transaction).
+   */
   async findPendingProviderPayouts(heldBefore: Date): Promise<PaymentEntity[]> {
     return this.paymentRepository.find({
       where: {
@@ -302,7 +309,7 @@ export class PaymentRepository {
         provider_amount: Not(IsNull()),
         createdAt: LessThanOrEqual(heldBefore),
       },
-      select: ['id', 'serviceId', 'provider_amount'],
+      select: ['id', 'serviceId', 'provider_amount', 'chargeId', 'createdAt'],
     });
   }
 
@@ -355,9 +362,20 @@ export class PaymentRepository {
       },
     );
   }
+
+  /** Connect release: provider share transferred to their Stripe account. */
+  async markTransferred(id: string, transferId: string): Promise<void> {
+    await this.paymentRepository.update(
+      { id },
+      {
+        providerTransferStatus: 'transferred',
+        stripeTransferId: transferId,
+        providerTransferredAt: new Date(),
+        paidToProvider: true,
+      },
+    );
+  }
 }
-
-
 
 interface FindOptions {
   take?: number;

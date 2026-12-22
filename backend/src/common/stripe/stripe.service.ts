@@ -33,6 +33,9 @@ countries.registerLocale(require('i18n-iso-countries/langs/en.json'));
 
 export type PayoutType = 'connect' | 'global_payouts' | 'unsupported';
 
+// Currency used by checkout. Held Connect payments are released in the same currency.
+const CHECKOUT_CURRENCY = 'usd';
+
 @Injectable()
 export class StripeService {
   private readonly stripe: Stripe;
@@ -49,6 +52,9 @@ export class StripeService {
   private readonly recipientCountries: Set<string>;
   private readonly localRailCountries: Set<string>;
   private payoutJobRunning = false;
+  private releaseJobRunning = false;
+  // true = UK/US provider money is held on the platform and released after the hold period
+  private readonly holdConnectFunds: boolean;
 
   constructor(
     private readonly configService: ConfigService,
@@ -99,6 +105,8 @@ export class StripeService {
     this.localRailCountries = this.parseCountryList(
       this.configService.get<string>('LOCAL_RAIL_COUNTRIES', ''),
     );
+    this.holdConnectFunds =
+      this.configService.get<string>('CONNECT_HOLD_ENABLED') === 'true';
   }
 
   // ---------------------------------------------------------------------------
@@ -476,10 +484,15 @@ export class StripeService {
           error: 'Provider payout setup incomplete',
         };
       }
-      paymentIntentData.application_fee_amount = platformFeeAmount;
-      paymentIntentData.transfer_data = {
-        destination: provider.stripeConnectAccountId,
-      };
+      if (!this.holdConnectFunds) {
+        // Instant split at payment time (original behaviour)
+        paymentIntentData.application_fee_amount = platformFeeAmount;
+        paymentIntentData.transfer_data = {
+          destination: provider.stripeConnectAccountId,
+        };
+      }
+      // else: the full amount stays on the platform; releaseHeldConnectPayments()
+      // transfers the provider's share after the hold period.
     } else if (!provider.stripeRecipientAccountId) {
       return {
         status: HttpStatus.BAD_REQUEST,
@@ -496,6 +509,10 @@ export class StripeService {
       provider_amount: providerAmount.toString(),
       platform_fee_amount: platformFeeAmount.toString(),
       payout_type: payoutType,
+      funds_held:
+        payoutType === 'global_payouts' || this.holdConnectFunds
+          ? 'true'
+          : 'false',
     };
 
     const lineItems = [
@@ -814,7 +831,8 @@ export class StripeService {
           provider_amount: providerAmount,
           platform_fee_amount: platformFeeAmount,
           // Global Payouts providers are paid later by the payout job
-          ...(metadata?.payout_type === 'global_payouts'
+          ...(metadata?.funds_held === 'true' ||
+          metadata?.payout_type === 'global_payouts'
             ? { providerTransferStatus: 'pending_payout' as const }
             : {}),
         };
@@ -876,8 +894,54 @@ export class StripeService {
         break;
       }
 
+      case 'charge.refunded': {
+        const charge = event.data.object as Stripe.Charge;
+        if (!charge.payment_intent) break;
+        const paymentIntentId = charge.payment_intent as string;
+
+        const row: any =
+          await this.paymentService.getByPaymentIntent(paymentIntentId);
+        if (!row) break;
+
+        if (charge.refunded) {
+          // Fully refunded: the payout jobs skip anything that is not 'succeeded'
+          await this.paymentService.upsertPayment({
+            paymentIntent: paymentIntentId,
+            status: 'refunded',
+          });
+        } else if (
+          row.providerTransferStatus === 'pending_payout' &&
+          row.amount_gross
+        ) {
+          // Partly refunded while still held: the provider is paid their share
+          // of what is left. Always computed from the original amounts, so
+          // several partial refunds stay correct.
+          const original = row.amount_gross - (row.platform_fee_amount ?? 0);
+          const remaining =
+            (charge.amount - charge.amount_refunded) / charge.amount;
+          await this.paymentService.upsertPayment({
+            paymentIntent: paymentIntentId,
+            provider_amount: Math.round(original * remaining),
+          });
+        }
+
+        if (
+          ['payout_processing', 'paid'].includes(row.providerTransferStatus)
+        ) {
+          // Provider was already paid by bank transfer: needs manual follow-up
+          console.error(
+            'REFUND AFTER PAYOUT - manual action needed',
+            paymentIntentId,
+            row.id,
+          );
+        }
+        break;
+      }
+
       case 'transfer.created': {
         const transfer = event.data.object as Stripe.Transfer;
+        // Transfers made by the release job update their own payment row
+        if (transfer.metadata?.payment_id) break;
         const sourceTransaction = transfer.source_transaction as string | null;
 
         if (!sourceTransaction) {
@@ -958,6 +1022,14 @@ export class StripeService {
         );
         break;
 
+      case 'v2.money_management.payout_intent.canceled':
+        // Stripe won't send it: release the rows so the next run pays them
+        await this.paymentService.markBatchByPayoutIntent(
+          payoutIntentId,
+          'pending_payout',
+        );
+        break;
+
       case 'v2.money_management.payout_intent.requires_action': {
         const intent: any = await this.stripeV2(
           'GET',
@@ -987,11 +1059,156 @@ export class StripeService {
   // ENABLE_PAYOUT_CRON=true on ONE instance only, to avoid double payouts.
   // ---------------------------------------------------------------------------
 
+  // ---------------------------------------------------------------------------
+  // Held payments for Connect providers (UK / US)
+  // Only used when CONNECT_HOLD_ENABLED=true. Runs daily: after the hold period,
+  // the provider's share is transferred to their Stripe account.
+  // Hold days: CONNECT_HOLD_DAYS, falling back to PAYOUT_HOLD_DAYS (default 7).
+  // ---------------------------------------------------------------------------
+
+  @Cron('0 9 * * *') // every day 09:00 server time
+  async releaseHeldConnectPayments() {
+    if (this.configService.get<string>('ENABLE_PAYOUT_CRON') !== 'true') return;
+    if (this.releaseJobRunning) return;
+    this.releaseJobRunning = true;
+
+    try {
+      const holdDays = Number(
+        this.configService.get(
+          'CONNECT_HOLD_DAYS',
+          this.configService.get('PAYOUT_HOLD_DAYS', 7),
+        ),
+      );
+      const pending =
+        await this.paymentService.findPendingProviderPayouts(holdDays);
+
+      for (const row of pending) {
+        if (!row.serviceId || !row.chargeId || !row.provider_amount) continue;
+
+        const service = await this.serviceRepo.getServiceById({
+          id: row.serviceId,
+        });
+        if (!service) continue;
+        const provider: any = await this.userRepo.findOneById(
+          service.providerId,
+        );
+        // Global Payouts providers are paid by the weekly job
+        if (!provider?.stripeConnectAccountId) continue;
+
+        const batchId = randomUUID();
+        const claimed = await this.paymentService.markBatch(
+          [row.id],
+          batchId,
+          'payout_processing',
+        );
+        if (claimed !== 1) continue;
+
+        try {
+          const transfer = await this.stripe.transfers.create(
+            {
+              amount: row.provider_amount,
+              currency: CHECKOUT_CURRENCY,
+              destination: provider.stripeConnectAccountId,
+              source_transaction: row.chargeId,
+              metadata: { payment_id: row.id },
+            },
+            { idempotencyKey: `release-${row.id}` },
+          );
+          await this.paymentService.markTransferred(row.id, transfer.id);
+        } catch (err) {
+          console.error('Release failed, will retry next run', row.id, err);
+          await this.paymentService.markBatchByBatchId(
+            batchId,
+            'pending_payout',
+          );
+        }
+      }
+    } finally {
+      this.releaseJobRunning = false;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Admin refund / cancel (full or partial)
+  // Takes the provider's share back first when it was already released through
+  // Connect, then refunds the customer. Held payments are simply refunded.
+  // ---------------------------------------------------------------------------
+
+  async adminRefund(paymentId: string, amountCents?: number) {
+    const found: any = await this.paymentService.getPaymentById(paymentId);
+    const payment = found?.data;
+    if (!payment) throw new BadRequestException('Payment not found');
+    if (!payment.paymentIntent) {
+      throw new BadRequestException('Payment has no Stripe payment');
+    }
+    if (payment.status === 'refunded') {
+      throw new BadRequestException('Payment is already fully refunded');
+    }
+    if (payment.providerTransferStatus === 'payout_processing') {
+      throw new BadRequestException(
+        'A payout that includes this payment is in progress. Try again when it finishes.',
+      );
+    }
+
+    const gross: number = payment.amount_gross ?? payment.amount;
+    const refundAmount = amountCents ?? gross;
+    if (!gross || refundAmount <= 0 || refundAmount > gross) {
+      throw new BadRequestException('Invalid refund amount');
+    }
+
+    const warnings: string[] = [];
+
+    // Old instant-split payments (destination charges) are reversed by the
+    // refund itself, so skip the manual reversal for them.
+    const pi = await this.stripe.paymentIntents.retrieve(payment.paymentIntent);
+    const instantSplit = !!pi.transfer_data?.destination;
+
+    if (instantSplit) {
+      warnings.push(
+        'Old instant-split payment: the provider share and the commission were reversed by the refund.',
+      );
+    } else if (
+      payment.providerTransferStatus === 'transferred' &&
+      payment.stripeTransferId
+    ) {
+      // Provider already holds their share in Stripe: take it back first
+      const originalProvider = gross - (payment.platform_fee_amount ?? 0);
+      const reversal = Math.round((refundAmount * originalProvider) / gross);
+      if (reversal > 0) {
+        try {
+          await this.stripe.transfers.createReversal(payment.stripeTransferId, {
+            amount: reversal,
+            metadata: { payment_id: payment.id },
+          });
+        } catch (err) {
+          throw new BadRequestException(
+            `Could not take the provider's share back (${err.message}). Nothing was refunded.`,
+          );
+        }
+      }
+    } else if (payment.providerTransferStatus === 'paid') {
+      warnings.push(
+        'The provider was already paid by bank transfer. Recover their share manually.',
+      );
+    }
+
+    await this.stripe.refunds.create({
+      payment_intent: payment.paymentIntent,
+      ...(amountCents ? { amount: amountCents } : {}),
+      ...(instantSplit
+        ? { reverse_transfer: true, refund_application_fee: true }
+        : {}),
+    });
+
+    return { status: HttpStatus.OK, refunded: refundAmount, warnings };
+  }
+
   /** Manual trigger for testing. Refuses to run in production. */
   async runProviderPayoutsManually() {
     if (process.env.NODE_ENV === 'production') {
       throw new BadRequestException('Not available in production');
     }
+    await this.releaseHeldConnectPayments();
     await this.runProviderPayouts();
     return { status: 'done' };
   }

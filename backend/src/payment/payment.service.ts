@@ -10,8 +10,6 @@ import {
 } from './dto/payment-stats.dto';
 import { ProviderTransferStatus, UpsertPaymentDto } from './dto/payment.dto';
 
-
-
 @Injectable()
 export class PaymentService {
   constructor(private readonly paymentRepo: PaymentRepository) {}
@@ -27,6 +25,11 @@ export class PaymentService {
       return { status: HttpStatus.NOT_FOUND };
     }
     return { status: HttpStatus.OK, data: payment };
+  }
+
+  /** Raw payment row for a Stripe payment intent id (null if none). */
+  getByPaymentIntent(paymentIntent: string) {
+    return this.paymentRepo.getPaymentByPaymentIntend(paymentIntent);
   }
 
   async updatePayment(updatePaymentDto: UpdatePaymentDto) {
@@ -350,6 +353,11 @@ export class PaymentService {
     };
   }
 
+  // ---------------------------------------------------------------------------
+  // Hold + release (used by the Stripe service jobs)
+  // ---------------------------------------------------------------------------
+
+  /** Held payments (both routes) that are past the hold period. */
   async findPendingProviderPayouts(holdDays = 7) {
     const heldBefore = dayjs().subtract(holdDays, 'day').toDate();
     return this.paymentRepo.findPendingProviderPayouts(heldBefore);
@@ -373,10 +381,15 @@ export class PaymentService {
   ) {
     return this.paymentRepo.markBatchByPayoutIntent(payoutIntentId, status);
   }
+
+  /** Connect release: the provider share was transferred to their Stripe account. */
+  markTransferred(id: string, transferId: string) {
+    return this.paymentRepo.markTransferred(id, transferId);
+  }
 }
 
 function pct(prev: number, cur: number): number {
-    if (!prev && !cur) return 0;
-    if (!prev) return 100;
-    return Number((((cur - prev) / prev) * 100).toFixed(2));
+  if (!prev && !cur) return 0;
+  if (!prev) return 100;
+  return Number((((cur - prev) / prev) * 100).toFixed(2));
 }
