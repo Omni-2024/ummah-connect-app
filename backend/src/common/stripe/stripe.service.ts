@@ -33,7 +33,10 @@ countries.registerLocale(require('i18n-iso-countries/langs/en.json'));
 
 export type PayoutType = 'connect' | 'global_payouts' | 'unsupported';
 
-// Currency used by checkout. Held Connect payments are released in the same currency.
+// Customer-facing checkout / presentment currency.
+// Do NOT assume this is also the platform settlement currency. A UK Stripe
+// account can accept USD and settle the charge into GBP. Held Connect
+// transfers therefore use the charge's actual balance transaction currency.
 const CHECKOUT_CURRENCY = 'usd';
 
 @Injectable()
@@ -1079,6 +1082,7 @@ export class StripeService {
           this.configService.get('PAYOUT_HOLD_DAYS', 7),
         ),
       );
+
       const pending =
         await this.paymentService.findPendingProviderPayouts(holdDays);
 
@@ -1089,10 +1093,12 @@ export class StripeService {
           id: row.serviceId,
         });
         if (!service) continue;
+
         const provider: any = await this.userRepo.findOneById(
           service.providerId,
         );
-        // Global Payouts providers are paid by the weekly job
+
+        // Global Payouts providers are handled by runProviderPayouts().
         if (!provider?.stripeConnectAccountId) continue;
 
         const batchId = randomUUID();
@@ -1104,19 +1110,94 @@ export class StripeService {
         if (claimed !== 1) continue;
 
         try {
+          /*
+           * IMPORTANT: checkout is presented in USD, but a UK Stripe account can
+           * settle that charge into GBP. When source_transaction is supplied,
+           * Stripe requires the Transfer currency to match the source charge's
+           * balance-transaction currency.
+           *
+           * Example:
+           *   Customer pays:            $100.00
+           *   Provider share in DB:      $90.00
+           *   Stripe settles charge:      £74.50
+           *   Provider transfer:          £67.05 (90% of £74.50)
+           */
+          const charge = await this.stripe.charges.retrieve(row.chargeId, {
+            expand: ['balance_transaction'],
+          });
+
+          const balanceTransaction = charge.balance_transaction;
+          if (
+            !balanceTransaction ||
+            typeof balanceTransaction === 'string' ||
+            balanceTransaction.object !== 'balance_transaction'
+          ) {
+            throw new Error(
+              `Balance transaction was not expanded for charge ${row.chargeId}`,
+            );
+          }
+
+          if (!charge.amount || charge.amount <= 0) {
+            throw new Error(`Invalid source charge amount for ${row.chargeId}`);
+          }
+
+          // row.provider_amount is stored in the checkout/presentment currency.
+          // Use it only to determine the provider's percentage of the original
+          // charge. Apply that percentage to Stripe's actual settlement amount.
+          const providerRatio = row.provider_amount / charge.amount;
+
+          if (providerRatio <= 0 || providerRatio > 1) {
+            throw new Error(
+              `Invalid provider ratio for payment ${row.id}: ${providerRatio}`,
+            );
+          }
+
+          const settlementProviderAmount = Math.round(
+            balanceTransaction.amount * providerRatio,
+          );
+
+          if (settlementProviderAmount <= 0) {
+            throw new Error(
+              `Calculated Connect transfer amount is invalid for payment ${row.id}`,
+            );
+          }
+
+          console.log('Releasing held Connect payment', {
+            paymentId: row.id,
+            chargeId: row.chargeId,
+            checkoutAmount: charge.amount,
+            checkoutCurrency: charge.currency,
+            settlementAmount: balanceTransaction.amount,
+            settlementCurrency: balanceTransaction.currency,
+            providerAmountAtCheckout: row.provider_amount,
+            providerRatio,
+            transferAmount: settlementProviderAmount,
+          });
+
           const transfer = await this.stripe.transfers.create(
             {
-              amount: row.provider_amount,
-              currency: CHECKOUT_CURRENCY,
+              amount: settlementProviderAmount,
+              currency: balanceTransaction.currency,
               destination: provider.stripeConnectAccountId,
               source_transaction: row.chargeId,
-              metadata: { payment_id: row.id },
+              metadata: {
+                payment_id: row.id,
+                checkout_currency: charge.currency,
+                settlement_currency: balanceTransaction.currency,
+                checkout_provider_amount: String(row.provider_amount),
+              },
             },
-            { idempotencyKey: `release-${row.id}` },
+            {
+              // Version the key because the old implementation attempted a
+              // different currency/amount for the same payment.
+              idempotencyKey: `release-v2-${row.id}`,
+            },
           );
+
           await this.paymentService.markTransferred(row.id, transfer.id);
         } catch (err) {
           console.error('Release failed, will retry next run', row.id, err);
+
           await this.paymentService.markBatchByBatchId(
             batchId,
             'pending_payout',
@@ -1171,20 +1252,35 @@ export class StripeService {
       payment.providerTransferStatus === 'transferred' &&
       payment.stripeTransferId
     ) {
-      // Provider already holds their share in Stripe: take it back first
-      const originalProvider = gross - (payment.platform_fee_amount ?? 0);
-      const reversal = Math.round((refundAmount * originalProvider) / gross);
-      if (reversal > 0) {
-        try {
+      /*
+       * Held Connect transfers can be in the platform settlement currency
+       * (for example GBP), even when checkout was in USD. Therefore reversal
+       * amounts must be calculated from the actual Stripe Transfer, not from
+       * the USD provider_amount stored in our payment row.
+       */
+      try {
+        const transfer = await this.stripe.transfers.retrieve(
+          payment.stripeTransferId,
+        );
+
+        const refundRatio = refundAmount / gross;
+        const requestedReversal = Math.round(transfer.amount * refundRatio);
+        const remainingReversible = Math.max(
+          0,
+          transfer.amount - (transfer.amount_reversed ?? 0),
+        );
+        const reversalAmount = Math.min(requestedReversal, remainingReversible);
+
+        if (reversalAmount > 0) {
           await this.stripe.transfers.createReversal(payment.stripeTransferId, {
-            amount: reversal,
+            amount: reversalAmount,
             metadata: { payment_id: payment.id },
           });
-        } catch (err) {
-          throw new BadRequestException(
-            `Could not take the provider's share back (${err.message}). Nothing was refunded.`,
-          );
         }
+      } catch (err) {
+        throw new BadRequestException(
+          `Could not take the provider's share back (${err.message}). Nothing was refunded.`,
+        );
       }
     } else if (payment.providerTransferStatus === 'paid') {
       warnings.push(
