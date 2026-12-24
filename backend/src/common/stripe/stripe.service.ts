@@ -1,5 +1,7 @@
 import {
   BadRequestException,
+  ConflictException,
+  ServiceUnavailableException,
   forwardRef,
   HttpStatus,
   Inject,
@@ -31,12 +33,9 @@ import { EmailService } from '../email/email.service';
 // eslint-disable-next-line @typescript-eslint/no-var-requires
 countries.registerLocale(require('i18n-iso-countries/langs/en.json'));
 
-export type PayoutType = 'connect' | 'global_payouts' | 'unsupported';
+export type PayoutType = 'connect' | 'global_payouts' | 'none';
 
-// Customer-facing checkout / presentment currency.
-// Do NOT assume this is also the platform settlement currency. A UK Stripe
-// account can accept USD and settle the charge into GBP. Held Connect
-// transfers therefore use the charge's actual balance transaction currency.
+// Checkout/presentment currency only. A UK platform may settle USD charges in GBP.
 const CHECKOUT_CURRENCY = 'usd';
 
 @Injectable()
@@ -51,9 +50,13 @@ export class StripeService {
   // Global Payouts (v2 API) settings
   private readonly payoutsKey?: string;
   private readonly v2WebhookSecret?: string;
-  private readonly connectCountries: Set<string>;
-  private readonly recipientCountries: Set<string>;
-  private readonly localRailCountries: Set<string>;
+  // Country Specs are a discovery hint, not account-specific Connect approval.
+  private countrySpecsCache?: {
+    expiresAt: number;
+    specs: Map<string, Stripe.CountrySpec>;
+  };
+  private readonly accountSetupInProgress = new Set<string>();
+  private readonly liveStripe: boolean;
   private payoutJobRunning = false;
   private releaseJobRunning = false;
   // true = UK/US provider money is held on the platform and released after the hold period
@@ -87,6 +90,10 @@ export class StripeService {
     this.commissionPercentage = commissionNum / 100;
     const stripeSecret = this.configService.getOrThrow<string>('STRIPE_SECRET');
     this.stripe = new Stripe(stripeSecret);
+    // Do not allow live money movement by merely setting NODE_ENV=development.
+    this.liveStripe =
+      process.env.NODE_ENV === 'production' ||
+      /^(sk|rk)_live_/.test(stripeSecret);
     this.baseUrl = this.configService.getOrThrow<string>('APP_BASE_URL');
     this.webhookSecret = this.configService.getOrThrow<string>(
       'STRIPE_WEBHOOK_SECRET',
@@ -97,17 +104,17 @@ export class StripeService {
     this.v2WebhookSecret = this.configService.get<string>(
       'STRIPE_V2_WEBHOOK_SECRET',
     );
-    this.connectCountries = this.parseCountryList(
-      this.configService.get<string>('CONNECT_COUNTRIES', 'GB,US'),
-    );
-    this.recipientCountries = this.parseCountryList(
-      this.configService.get<string>('RECIPIENT_COUNTRIES', 'EG'),
-    );
-    // Countries where Stripe lists the payout method as "Local bank method".
-    // Everything else uses the swift capability (Egypt, Sri Lanka, ...).
-    this.localRailCountries = this.parseCountryList(
-      this.configService.get<string>('LOCAL_RAIL_COUNTRIES', ''),
-    );
+    if (
+      this.payoutsKey &&
+      /^(sk|rk)_(test|live)_/.test(stripeSecret) &&
+      /^(sk|rk)_(test|live)_/.test(this.payoutsKey) &&
+      /^(sk|rk)_live_/.test(stripeSecret) !==
+        /^(sk|rk)_live_/.test(this.payoutsKey)
+    ) {
+      throw new Error(
+        'Stripe Payments and Global Payouts keys must use the same mode',
+      );
+    }
     this.holdConnectFunds =
       this.configService.get<string>('CONNECT_HOLD_ENABLED') === 'true';
   }
@@ -116,18 +123,14 @@ export class StripeService {
   // Helpers: country + payout routing
   // ---------------------------------------------------------------------------
 
-  private parseCountryList(value: string): Set<string> {
-    return new Set(
-      value
-        .split(',')
-        .map((c) => c.trim().toUpperCase())
-        .filter(Boolean),
-    );
-  }
-
   /** "Egypt" -> "EG". Throws if the stored country name isn't recognised. */
   private toIso(countryName: string): string {
-    const iso = countries.getAlpha2Code((countryName ?? '').trim(), 'en');
+    const input = (countryName ?? '').trim();
+    const upper = input.toUpperCase();
+    const iso =
+      countries.isValid(upper) && upper.length === 2
+        ? upper
+        : countries.getAlpha2Code(input, 'en');
     if (!iso) {
       throw new BadRequestException(`Unknown country: "${countryName}"`);
     }
@@ -135,26 +138,115 @@ export class StripeService {
   }
 
   /**
-   * Decides how a provider is paid. Already-onboarded providers keep their
-   * existing route; new providers are routed by country.
+   * How a provider is paid, from the payout account they already have. There is no
+   * country list: Stripe decides the route when the account is created
+   * (see createConnectedAccount). 'none' means payout setup has not been done.
    */
   getProviderPayoutType(provider: any): PayoutType {
+    if (provider.stripeConnectAccountId && provider.stripeRecipientAccountId) {
+      throw new ConflictException(
+        'Provider has conflicting Stripe payout accounts',
+      );
+    }
     if (provider.stripeConnectAccountId) return 'connect';
     if (provider.stripeRecipientAccountId) return 'global_payouts';
-
-    const iso = this.toIso(provider.country);
-    if (this.connectCountries.has(iso)) return 'connect';
-    if (this.recipientCountries.has(iso)) return 'global_payouts';
-    return 'unsupported';
+    return 'none';
   }
 
   /**
-   * Stripe's recipient capability for a country.
-   * "Wire" payout-method countries (Egypt, Sri Lanka, ...) use the `swift` capability;
-   * "Local bank method" countries use `local`.
+   * Query Stripe for country specs (cached for one hour) and the platform's
+   * transfer destinations. A matching spec only makes Connect a candidate.
+   * Actual account creation/capabilities are still validated by Stripe.
    */
-  private recipientCapability(iso: string): 'swift' | 'local' {
-    return this.localRailCountries.has(iso) ? 'local' : 'swift';
+  private async connectCountrySupported(iso: string): Promise<boolean> {
+    if (
+      !this.countrySpecsCache ||
+      this.countrySpecsCache.expiresAt <= Date.now()
+    ) {
+      const specs = new Map<string, Stripe.CountrySpec>();
+      for await (const spec of this.stripe.countrySpecs.list({ limit: 100 })) {
+        specs.set(spec.id.toUpperCase(), spec);
+      }
+      this.countrySpecsCache = {
+        specs,
+        expiresAt: Date.now() + 60 * 60 * 1000,
+      };
+    }
+    const platformCountry = this.toIso(
+      this.configService.get<string>('STRIPE_PLATFORM_COUNTRY', 'GB'),
+    );
+    const platform = this.countrySpecsCache.specs.get(platformCountry);
+    if (!platform || !Array.isArray(platform.supported_transfer_countries)) {
+      throw new ServiceUnavailableException(
+        'Stripe platform country configuration is unavailable',
+      );
+    }
+    return (
+      this.countrySpecsCache.specs.has(iso) &&
+      (iso === platformCountry ||
+        platform.supported_transfer_countries.includes(iso))
+    );
+  }
+
+  // Only explicit eligibility errors permit switching routes. Invalid email,
+  // authentication, permissions, platform rejection, timeouts and unknown
+  // errors must NOT be masked as country unavailability.
+  private isCountryRejection(err: any): boolean {
+    const status = err?.stripeStatus ?? err?.statusCode ?? err?.raw?.statusCode;
+    const code = err?.stripeCode ?? err?.code ?? err?.raw?.code;
+    return (
+      status === 400 &&
+      [
+        'country_unsupported',
+        'cross_border_connected_account_creation_not_allowed',
+      ].includes(code)
+    );
+  }
+
+  private isCapabilityRejection(err: any): boolean {
+    const status = err?.stripeStatus ?? err?.statusCode ?? err?.raw?.statusCode;
+    const code = err?.stripeCode ?? err?.code ?? err?.raw?.code;
+    return (
+      status === 400 &&
+      [
+        'account_capability_not_supported',
+        'capability_not_available_in_country',
+        'capability_not_available_for_entity_type_in_country',
+      ].includes(code)
+    );
+  }
+
+  private globalPayoutsAllowed(): boolean {
+    const live =
+      this.liveStripe || /^(sk|rk)_live_/.test(this.payoutsKey ?? '');
+    return (
+      !live ||
+      this.configService.get<string>('GLOBAL_PAYOUTS_LIVE_APPROVED') === 'true'
+    );
+  }
+
+  private assertGlobalPayoutsAllowed(): void {
+    if (!this.payoutsKey) {
+      throw new ServiceUnavailableException('Global Payouts is not configured');
+    }
+    if (!this.globalPayoutsAllowed()) {
+      throw new ServiceUnavailableException(
+        'Live Global Payouts is not enabled',
+      );
+    }
+  }
+
+  private nonnegativeInteger(value: unknown, name: string): number {
+    const parsed = Number(value);
+    if (
+      value == null ||
+      value === '' ||
+      !Number.isSafeInteger(parsed) ||
+      parsed < 0
+    ) {
+      throw new Error('Invalid non-negative integer: ' + name);
+    }
+    return parsed;
   }
 
   /** Minimal wrapper for Stripe's v2 REST API (Global Payouts). */
@@ -181,9 +273,14 @@ export class StripeService {
     });
     const json: any = await res.json();
     if (!res.ok) {
-      throw new BadRequestException(
+      const failure: any = new BadRequestException(
         json?.error?.message ?? 'Stripe v2 request failed',
       );
+      failure.stripeStatus = res.status;
+      failure.stripeCode = json?.error?.code;
+      failure.stripeParam = json?.error?.param;
+      failure.stripeRequestId = res.headers.get('request-id');
+      throw failure;
     }
     return json as T;
   }
@@ -220,85 +317,307 @@ export class StripeService {
   // Provider payout accounts (Connect OR Global Payouts recipient)
   // ---------------------------------------------------------------------------
 
-  /** Creates the right kind of payout account for the provider's country. */
+  /**
+   * Automatically pick a payout route without a manually maintained country list.
+   * Never treat an existing account as an invitation to create a second account.
+   */
   async createConnectedAccount(providerId: string) {
-    const provider: any = await this.userRepo.findOneById(providerId);
-    if (!provider) throw new BadRequestException('Provider not found');
+    if (this.accountSetupInProgress.has(providerId)) {
+      throw new ConflictException('Payout setup is already in progress');
+    }
+    this.accountSetupInProgress.add(providerId);
+    try {
+      const provider: any = await this.userRepo.findOneById(providerId);
+      if (!provider) throw new BadRequestException('Provider not found');
+      const iso = this.toIso(provider.country);
+      const existing = this.getProviderPayoutType(provider);
 
-    const type = this.getProviderPayoutType(provider);
-    if (type === 'unsupported') {
+      if (existing === 'connect') {
+        const account = await this.stripe.accounts.retrieve(
+          provider.stripeConnectAccountId,
+        );
+        if (account.country !== iso || !account.capabilities?.transfers) {
+          throw new ConflictException(
+            'Existing Connect account requires review',
+          );
+        }
+        return {
+          status: HttpStatus.OK,
+          payoutType: 'connect' as const,
+          stripeConnectAccountId: account.id,
+        };
+      }
+      if (existing === 'global_payouts') {
+        this.assertGlobalPayoutsAllowed();
+        await this.ensureRecipientCapability(
+          provider.stripeRecipientAccountId,
+          iso,
+        );
+        return {
+          status: HttpStatus.OK,
+          payoutType: 'global_payouts' as const,
+          recipientAccountId: provider.stripeRecipientAccountId,
+        };
+      }
+
+      if (await this.connectCountrySupported(iso)) {
+        try {
+          return await this.createConnectAccount(provider, iso);
+        } catch (err) {
+          if (!this.isCountryRejection(err) && !this.isCapabilityRejection(err))
+            throw err;
+          console.warn(
+            'Connect eligibility rejected; trying recipient route',
+            providerId,
+            iso,
+          );
+        }
+      }
+
+      this.assertGlobalPayoutsAllowed();
+      const rails = this.recipientRails(iso);
+      for (const capability of rails) {
+        // Catch a definitive create rejection only, not database errors or
+        // errors inspecting an account that was already created.
+        let account: any;
+        try {
+          account = await this.createRecipientAccount(
+            provider,
+            iso,
+            capability,
+          );
+        } catch (err) {
+          if (this.isCountryRejection(err)) break;
+          if (!this.isCapabilityRejection(err)) throw err;
+          continue;
+        }
+
+        // Persist the ID immediately. Any further capability requests use THIS
+        // account, never a second recipient object.
+        await this.persistPayoutAccount(provider, 'global_payouts', account.id);
+        await this.ensureRecipientCapability(account.id, iso, account);
+        return {
+          status: HttpStatus.OK,
+          payoutType: 'global_payouts' as const,
+          recipientAccountId: account.id,
+        };
+      }
       throw new BadRequestException(
         'Payouts are not yet available in your country',
       );
+    } finally {
+      this.accountSetupInProgress.delete(providerId);
     }
+  }
 
-    if (type === 'global_payouts') {
-      return this.createRecipientAccount(provider);
+  private recipientRails(iso: string): Array<'swift' | 'local' | 'fps'> {
+    // Domestic GBP recipients use FPS. For cross-border recipients, Stripe
+    // validates the requested rail. Prefer the existing SWIFT-first behavior.
+    const platform = this.toIso(
+      this.configService.get<string>('STRIPE_PLATFORM_COUNTRY', 'GB'),
+    );
+    return iso === 'GB' && platform === 'GB' ? ['fps'] : ['swift', 'local'];
+  }
+
+  private async persistPayoutAccount(
+    provider: any,
+    type: 'connect' | 'global_payouts',
+    accountId: string,
+  ) {
+    if (!accountId) throw new Error('Stripe did not return an account ID');
+    const fresh: any = await this.userRepo.findOneById(provider.id);
+    if (!fresh) throw new Error('Provider disappeared during account creation');
+    const route = this.getProviderPayoutType(fresh);
+    const savedId =
+      type === 'connect'
+        ? fresh.stripeConnectAccountId
+        : fresh.stripeRecipientAccountId;
+    if (route !== 'none' && (route !== type || savedId !== accountId)) {
+      throw new ConflictException(
+        'Another payout account already exists; reconcile before retrying',
+      );
     }
+    if (savedId === accountId) return;
+    if (type === 'connect') fresh.stripeConnectAccountId = accountId;
+    else fresh.stripeRecipientAccountId = accountId;
+    try {
+      await this.userRepo.update(fresh);
+    } catch (err) {
+      console.error(
+        'Stripe account created but DB persistence failed; reconcile before retrying',
+        {
+          providerId: provider.id,
+          accountId,
+          type,
+        },
+      );
+      throw err;
+    }
+  }
 
-    // Connect (Express) – only for countries in CONNECT_COUNTRIES
-    if (!provider.stripeConnectAccountId) {
-      const account = await this.stripe.accounts.create({
+  /** Stripe Connect (Express) account. */
+  private async createConnectAccount(provider: any, iso: string) {
+    const account = await this.stripe.accounts.create(
+      {
         type: 'express',
-        country: this.toIso(provider.country),
+        country: iso,
         email: provider.email,
         capabilities: {
           card_payments: { requested: true },
           transfers: { requested: true },
         },
-      });
-
-      provider.stripeConnectAccountId = account.id;
-      await this.userRepo.update(provider);
-
-      return {
-        status: HttpStatus.OK,
-        payoutType: 'connect',
-        stripeConnectAccountId: account.id,
-      };
+        metadata: { provider_id: provider.id },
+      },
+      { idempotencyKey: `connect-account-${provider.id}-${iso}` },
+    );
+    await this.persistPayoutAccount(provider, 'connect', account.id);
+    if (!account.capabilities?.transfers) {
+      throw new ConflictException(
+        'Connect transfer capability requires review',
+      );
     }
-
     return {
       status: HttpStatus.OK,
-      payoutType: 'connect',
-      stripeConnectAccountId: provider.stripeConnectAccountId,
+      payoutType: 'connect' as const,
+      stripeConnectAccountId: account.id,
     };
   }
 
-  /** Global Payouts recipient (v2 Account with recipient configuration). */
-  private async createRecipientAccount(provider: any) {
-    if (!provider.stripeRecipientAccountId) {
-      const iso = this.toIso(provider.country);
-      const cap = this.recipientCapability(iso);
-
-      const account = await this.stripeV2<{ id: string }>(
-        'POST',
-        '/v2/core/accounts',
-        {
-          contact_email: provider.email,
-          display_name: provider.name,
-          identity: {
-            country: iso.toLowerCase(),
-            entity_type: 'individual',
-          },
-          configuration: {
-            recipient: {
-              capabilities: { bank_accounts: { [cap]: { requested: true } } },
+  private async createRecipientAccount(
+    provider: any,
+    iso: string,
+    capability: 'swift' | 'local' | 'fps',
+  ) {
+    return this.stripeV2<any>(
+      'POST',
+      '/v2/core/accounts',
+      {
+        contact_email: provider.email,
+        display_name: provider.name,
+        identity: {
+          country: iso.toLowerCase(),
+          entity_type: 'individual',
+        },
+        configuration: {
+          recipient: {
+            capabilities: {
+              bank_accounts: { [capability]: { requested: true } },
             },
           },
-          include: ['identity', 'configuration.recipient', 'requirements'],
         },
+        include: ['identity', 'configuration.recipient', 'requirements'],
+      },
+      `recipient-account-${provider.id}-${iso}-${capability}`,
+    );
+  }
+
+  private async retrieveRecipient(accountId: string) {
+    return this.stripeV2<any>(
+      'GET',
+      `/v2/core/accounts/${accountId}?include[0]=configuration.recipient&include[1]=identity&include[2]=requirements`,
+    );
+  }
+
+  // A restricted or pending capability may simply need KYC/bank details.
+  // Only a definite unsupported status/reason permits trying another rail.
+  private capabilityUnavailable(cap: any): boolean {
+    return (
+      cap?.status === 'unsupported' ||
+      (Array.isArray(cap?.status_details) &&
+        cap.status_details.some((detail: any) =>
+          [
+            'account_capability_not_supported',
+            'capability_not_available_in_country',
+            'capability_not_available_for_entity_type_in_country',
+          ].includes(detail?.code),
+        ))
+    );
+  }
+
+  private async ensureRecipientCapability(
+    accountId: string,
+    iso: string,
+    created?: any,
+  ) {
+    let account = created ?? (await this.retrieveRecipient(accountId));
+    if (account?.closed || account?.identity?.country?.toUpperCase() !== iso) {
+      throw new ConflictException(
+        'Recipient account is closed or has a different country',
       );
-
-      provider.stripeRecipientAccountId = account.id;
-      await this.userRepo.update(provider);
     }
-
-    return {
-      status: HttpStatus.OK,
-      payoutType: 'global_payouts',
-      recipientAccountId: provider.stripeRecipientAccountId,
-    };
+    const rails = this.recipientRails(iso);
+    const existingCaps =
+      account?.configuration?.recipient?.capabilities?.bank_accounts;
+    if (!existingCaps)
+      throw new ServiceUnavailableException(
+        'Stripe recipient capabilities unavailable',
+      );
+    // Keep a previously requested viable rail instead of adding another one.
+    if (
+      rails.some(
+        (rail) =>
+          existingCaps[rail] &&
+          !this.capabilityUnavailable(existingCaps[rail]) &&
+          ['active', 'pending', 'restricted'].includes(
+            existingCaps[rail].status,
+          ),
+      )
+    )
+      return;
+    for (const rail of rails) {
+      const caps =
+        account?.configuration?.recipient?.capabilities?.bank_accounts;
+      if (!caps)
+        throw new ServiceUnavailableException(
+          'Stripe recipient capabilities unavailable',
+        );
+      const cap = caps[rail];
+      if (
+        cap &&
+        !this.capabilityUnavailable(cap) &&
+        ['active', 'pending', 'restricted'].includes(cap.status)
+      ) {
+        return; // Onboarding may not be complete. Checkout checks readiness.
+      }
+      if (cap && this.capabilityUnavailable(cap)) continue;
+      // Missing/unrequested capability: add the rail to the existing account.
+      try {
+        account = await this.stripeV2<any>(
+          'POST',
+          `/v2/core/accounts/${accountId}`,
+          {
+            configuration: {
+              recipient: {
+                capabilities: {
+                  bank_accounts: { [rail]: { requested: true } },
+                },
+              },
+            },
+            include: ['identity', 'configuration.recipient', 'requirements'],
+          },
+          `recipient-capability-${accountId}-${rail}`,
+        );
+      } catch (err) {
+        if (this.isCapabilityRejection(err)) continue;
+        throw err;
+      }
+      const updated =
+        account?.configuration?.recipient?.capabilities?.bank_accounts?.[rail];
+      if (
+        updated &&
+        !this.capabilityUnavailable(updated) &&
+        ['active', 'pending', 'restricted'].includes(updated.status)
+      )
+        return;
+      if (!updated || !this.capabilityUnavailable(updated)) {
+        throw new ServiceUnavailableException(
+          'Recipient capability requires review',
+        );
+      }
+    }
+    throw new BadRequestException(
+      'No supported bank payout capability is available for this recipient',
+    );
   }
 
   /**
@@ -348,13 +667,13 @@ export class StripeService {
 
     const type = this.getProviderPayoutType(provider);
 
-    if (type === 'unsupported') {
+    if (type === 'none') {
       return {
         payoutType: type,
         ready: false,
         chargesEnabled: false,
         payoutsEnabled: false,
-        reason: 'country_not_supported',
+        reason: 'payout_setup_not_started',
       };
     }
 
@@ -393,26 +712,33 @@ export class StripeService {
     );
     return {
       payoutType: type,
-      ready: !!(account.charges_enabled && account.payouts_enabled),
+      ready: !!(
+        account.country === this.toIso(provider.country) &&
+        account.capabilities?.transfers === 'active' &&
+        account.payouts_enabled &&
+        (this.holdConnectFunds || account.charges_enabled)
+      ),
       chargesEnabled: account.charges_enabled,
       payoutsEnabled: account.payouts_enabled,
     };
   }
 
+  /** Only active, requested bank-rail capabilities can be used. */
   private async getRecipientStatus(
     recipientAccountId: string,
     iso: string,
-  ): Promise<{ ready: boolean }> {
-    const acct: any = await this.stripeV2(
-      'GET',
-      `/v2/core/accounts/${recipientAccountId}?include[0]=configuration.recipient`,
+  ): Promise<{ ready: boolean; capability?: string }> {
+    if (!this.globalPayoutsAllowed()) return { ready: false };
+    const acct = await this.retrieveRecipient(recipientAccountId);
+    if (acct?.closed || acct?.identity?.country?.toUpperCase() !== iso) {
+      return { ready: false };
+    }
+    const caps =
+      acct?.configuration?.recipient?.capabilities?.bank_accounts ?? {};
+    const capability = this.recipientRails(iso).find(
+      (name) => caps[name]?.status === 'active',
     );
-    const cap = this.recipientCapability(iso);
-    // Verify this path against a real sandbox response and adjust if needed.
-    const status =
-      acct?.configuration?.recipient?.capabilities?.bank_accounts?.[cap]
-        ?.status;
-    return { ready: status === 'active' };
+    return { ready: !!capability, capability };
   }
 
   // ---------------------------------------------------------------------------
@@ -469,11 +795,18 @@ export class StripeService {
     const providerAmount = amountInCents - platformFeeAmount;
 
     const payoutType = this.getProviderPayoutType(provider);
-    if (payoutType === 'unsupported') {
+    if (payoutType === 'none') {
       return {
         status: HttpStatus.BAD_REQUEST,
         error: 'Provider cannot receive payouts yet',
       };
+    }
+
+    // An account ID is not proof of onboarding or ability to receive funds.
+    if (payoutType === 'global_payouts') this.assertGlobalPayoutsAllowed();
+    const payoutStatus = await this.checkConnectedAccountStatus(provider.id);
+    if (!payoutStatus.ready) {
+      throw new BadRequestException('Provider payout onboarding is incomplete');
     }
 
     // Connect providers: split automatically at payment time.
@@ -521,7 +854,7 @@ export class StripeService {
     const lineItems = [
       {
         price_data: {
-          currency: 'usd',
+          currency: CHECKOUT_CURRENCY,
           product_data: {
             name: productName,
             description: productTagline,
@@ -693,7 +1026,7 @@ export class StripeService {
     // connect / global_payouts logic as createCheckout if it is used for services.
     const paymentIntent = await this.stripe.paymentIntents.create({
       amount: Math.round(price * 100),
-      currency: 'usd',
+      currency: CHECKOUT_CURRENCY,
       customer: stripeCustomerId,
       payment_method_types: ['card'],
       metadata: {
@@ -816,14 +1149,38 @@ export class StripeService {
 
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
-        const payment_intent = session.payment_intent as string;
+        const payment_intent =
+          typeof session.payment_intent === 'string'
+            ? session.payment_intent
+            : session.payment_intent?.id;
+        if (!payment_intent || session.payment_status !== 'paid') break;
         const metadata = session.metadata;
+        const current: any =
+          await this.paymentService.getByPaymentIntent(payment_intent);
+        const hasPayoutState = [
+          'pending_payout',
+          'payout_processing',
+          'transferred',
+          'paid',
+          'payout_failed',
+        ].includes(current?.providerTransferStatus);
 
         const amountGross = Number(
           metadata?.amount_gross || session.amount_total,
         );
         const providerAmount = Number(metadata?.provider_amount);
         const platformFeeAmount = Number(metadata?.platform_fee_amount);
+        if (
+          ![amountGross, providerAmount, platformFeeAmount].every(
+            Number.isSafeInteger,
+          ) ||
+          amountGross <= 0 ||
+          providerAmount < 0 ||
+          platformFeeAmount < 0 ||
+          providerAmount + platformFeeAmount !== amountGross
+        ) {
+          throw new BadRequestException('Invalid checkout payment amounts');
+        }
 
         const upsertPaymentDto: UpsertPaymentDto = {
           userId: metadata?.user_id,
@@ -831,11 +1188,16 @@ export class StripeService {
           serviceName: metadata?.service_name,
           paymentIntent: payment_intent,
           amount_gross: amountGross,
-          provider_amount: providerAmount,
+          // A retried checkout webhook must not undo a partial refund or
+          // reset a processing/paid/transferred payment to pending.
+          ...(current?.provider_amount == null
+            ? { provider_amount: providerAmount }
+            : {}),
           platform_fee_amount: platformFeeAmount,
-          // Global Payouts providers are paid later by the payout job
-          ...(metadata?.funds_held === 'true' ||
-          metadata?.payout_type === 'global_payouts'
+          ...(!hasPayoutState &&
+          current?.status !== 'refunded' &&
+          (metadata?.funds_held === 'true' ||
+            metadata?.payout_type === 'global_payouts')
             ? { providerTransferStatus: 'pending_payout' as const }
             : {}),
         };
@@ -849,7 +1211,9 @@ export class StripeService {
         ) {
           console.log('Payment upserted (checkout.session.completed)');
         } else {
-          console.error('Payment upsert failed (checkout.session.completed)');
+          throw new ServiceUnavailableException(
+            'Payment persistence failed; Stripe should retry the webhook',
+          );
         }
 
         break;
@@ -943,8 +1307,41 @@ export class StripeService {
 
       case 'transfer.created': {
         const transfer = event.data.object as Stripe.Transfer;
-        // Transfers made by the release job update their own payment row
-        if (transfer.metadata?.payment_id) break;
+        // Recover a successful held transfer even if the job crashed before its DB update.
+        if (transfer.metadata?.payment_id) {
+          const found: any = await this.paymentService.getPaymentById(
+            transfer.metadata.payment_id,
+          );
+          const row = found?.data;
+          const sourceId =
+            typeof transfer.source_transaction === 'string'
+              ? transfer.source_transaction
+              : transfer.source_transaction?.id;
+          if (
+            !row ||
+            row.chargeId !== sourceId ||
+            (row.stripeTransferId && row.stripeTransferId !== transfer.id)
+          ) {
+            console.error(
+              'Held Connect transfer requires reconciliation',
+              transfer.id,
+            );
+            break;
+          }
+          if (
+            row.providerTransferStatus === 'payout_processing' ||
+            row.providerTransferStatus === 'transferred'
+          ) {
+            await this.paymentService.markTransferred(row.id, transfer.id);
+          } else {
+            console.error(
+              'Unexpected payment state for Stripe transfer',
+              row.id,
+              transfer.id,
+            );
+          }
+          break;
+        }
         const sourceTransaction = transfer.source_transaction as string | null;
 
         if (!sourceTransaction) {
@@ -1017,43 +1414,47 @@ export class StripeService {
     const payoutIntentId: string | undefined = event.related_object?.id;
     if (!payoutIntentId) return { status: HttpStatus.OK };
 
-    switch (event.type) {
-      case 'v2.money_management.payout_intent.posted':
-        await this.paymentService.markBatchByPayoutIntent(
-          payoutIntentId,
-          'paid',
-        );
-        break;
-
-      case 'v2.money_management.payout_intent.canceled':
-        // Stripe won't send it: release the rows so the next run pays them
-        await this.paymentService.markBatchByPayoutIntent(
-          payoutIntentId,
-          'pending_payout',
-        );
-        break;
-
-      case 'v2.money_management.payout_intent.requires_action': {
-        const intent: any = await this.stripeV2(
-          'GET',
-          `/v2/money_management/payout_intents/${payoutIntentId}`,
-        );
-        // Only failures need handling here; confirmation is done in the payout job.
-        if (intent?.next_action?.type === 'handle_failure') {
-          console.error('Payout failed', payoutIntentId, intent.next_action);
-          await this.paymentService.markBatchByPayoutIntent(
-            payoutIntentId,
-            'payout_failed',
-          );
-        }
-        break;
-      }
-
-      default:
-        break;
+    if (
+      [
+        'v2.money_management.payout_intent.posted',
+        'v2.money_management.payout_intent.canceled',
+        'v2.money_management.payout_intent.requires_action',
+      ].includes(event.type)
+    ) {
+      await this.reconcilePayoutIntent(payoutIntentId);
     }
 
     return { status: HttpStatus.OK };
+  }
+
+  /**
+   * Fetch current Stripe status instead of trusting event order. Never reset an
+   * ambiguous, canceled or failed payout to pending automatically. Resolve or
+   * retry the SAME PayoutIntent in Stripe when appropriate.
+   */
+  private async reconcilePayoutIntent(payoutIntentId: string) {
+    const intent: any = await this.stripeV2(
+      'GET',
+      `/v2/money_management/payout_intents/${payoutIntentId}`,
+    );
+    if (intent.status === 'posted') {
+      await this.paymentService.markBatchByPayoutIntent(payoutIntentId, 'paid');
+    } else if (
+      intent.status === 'canceled' ||
+      (intent.status === 'requires_action' &&
+        intent.next_action?.type === 'handle_failure')
+    ) {
+      await this.paymentService.markBatchByPayoutIntent(
+        payoutIntentId,
+        'payout_failed',
+      );
+      console.error(
+        'Global payout needs review; do not create a replacement automatically',
+        payoutIntentId,
+      );
+    }
+    // Pending or confirmation required: keep payout_processing.
+    return intent;
   }
 
   // ---------------------------------------------------------------------------
@@ -1074,32 +1475,47 @@ export class StripeService {
     if (this.configService.get<string>('ENABLE_PAYOUT_CRON') !== 'true') return;
     if (this.releaseJobRunning) return;
     this.releaseJobRunning = true;
-
     try {
-      const holdDays = Number(
+      const holdDays = this.nonnegativeInteger(
         this.configService.get(
           'CONNECT_HOLD_DAYS',
           this.configService.get('PAYOUT_HOLD_DAYS', 7),
         ),
+        'CONNECT_HOLD_DAYS',
       );
-
       const pending =
         await this.paymentService.findPendingProviderPayouts(holdDays);
 
       for (const row of pending) {
         if (!row.serviceId || !row.chargeId || !row.provider_amount) continue;
-
         const service = await this.serviceRepo.getServiceById({
           id: row.serviceId,
         });
         if (!service) continue;
-
         const provider: any = await this.userRepo.findOneById(
           service.providerId,
         );
+        if (
+          !provider?.stripeConnectAccountId ||
+          this.getProviderPayoutType(provider) !== 'connect'
+        )
+          continue;
 
-        // Global Payouts providers are handled by runProviderPayouts().
-        if (!provider?.stripeConnectAccountId) continue;
+        // Check actual transfer capability and payout readiness before claiming.
+        try {
+          const account = await this.stripe.accounts.retrieve(
+            provider.stripeConnectAccountId,
+          );
+          if (
+            account.country !== this.toIso(provider.country) ||
+            account.capabilities?.transfers !== 'active' ||
+            !account.payouts_enabled
+          )
+            continue;
+        } catch (err) {
+          console.error('Connect readiness check failed', row.id, err);
+          continue;
+        }
 
         const batchId = randomUUID();
         const claimed = await this.paymentService.markBatch(
@@ -1108,100 +1524,61 @@ export class StripeService {
           'payout_processing',
         );
         if (claimed !== 1) continue;
-
+        let submitted = false;
         try {
-          /*
-           * IMPORTANT: checkout is presented in USD, but a UK Stripe account can
-           * settle that charge into GBP. When source_transaction is supplied,
-           * Stripe requires the Transfer currency to match the source charge's
-           * balance-transaction currency.
-           *
-           * Example:
-           *   Customer pays:            $100.00
-           *   Provider share in DB:      $90.00
-           *   Stripe settles charge:      £74.50
-           *   Provider transfer:          £67.05 (90% of £74.50)
-           */
-          const charge = await this.stripe.charges.retrieve(row.chargeId, {
-            expand: ['balance_transaction'],
-          });
-
-          const balanceTransaction = charge.balance_transaction;
-          if (
-            !balanceTransaction ||
-            typeof balanceTransaction === 'string' ||
-            balanceTransaction.object !== 'balance_transaction'
-          ) {
-            throw new Error(
-              `Balance transaction was not expanded for charge ${row.chargeId}`,
-            );
-          }
-
-          if (!charge.amount || charge.amount <= 0) {
-            throw new Error(`Invalid source charge amount for ${row.chargeId}`);
-          }
-
-          // row.provider_amount is stored in the checkout/presentment currency.
-          // Use it only to determine the provider's percentage of the original
-          // charge. Apply that percentage to Stripe's actual settlement amount.
-          const providerRatio = row.provider_amount / charge.amount;
-
-          if (providerRatio <= 0 || providerRatio > 1) {
-            throw new Error(
-              `Invalid provider ratio for payment ${row.id}: ${providerRatio}`,
-            );
-          }
-
-          const settlementProviderAmount = Math.round(
-            balanceTransaction.amount * providerRatio,
+          const payment = await this.getClaimedPayment(row.id, row.chargeId);
+          const settled = await this.settledShare(
+            row.chargeId,
+            payment.provider_amount,
+            payment,
           );
-
-          if (settlementProviderAmount <= 0) {
-            throw new Error(
-              `Calculated Connect transfer amount is invalid for payment ${row.id}`,
-            );
-          }
-
           console.log('Releasing held Connect payment', {
             paymentId: row.id,
             chargeId: row.chargeId,
-            checkoutAmount: charge.amount,
-            checkoutCurrency: charge.currency,
-            settlementAmount: balanceTransaction.amount,
-            settlementCurrency: balanceTransaction.currency,
-            providerAmountAtCheckout: row.provider_amount,
-            providerRatio,
-            transferAmount: settlementProviderAmount,
+            providerAmountAtCheckout: payment.provider_amount,
+            transferAmount: settled.amount,
+            transferCurrency: settled.currency,
           });
 
+          // Retain the previous audited v2 key; do not include mutable amount
+          // or currency in it. Reconcile transfers from older versions first.
+          submitted = true;
           const transfer = await this.stripe.transfers.create(
             {
-              amount: settlementProviderAmount,
-              currency: balanceTransaction.currency,
+              amount: settled.amount,
+              currency: settled.currency,
               destination: provider.stripeConnectAccountId,
               source_transaction: row.chargeId,
               metadata: {
                 payment_id: row.id,
-                checkout_currency: charge.currency,
-                settlement_currency: balanceTransaction.currency,
-                checkout_provider_amount: String(row.provider_amount),
+                checkout_currency: CHECKOUT_CURRENCY,
+                settlement_currency: settled.currency,
+                checkout_provider_amount: String(payment.provider_amount),
               },
             },
-            {
-              // Version the key because the old implementation attempted a
-              // different currency/amount for the same payment.
-              idempotencyKey: `release-v2-${row.id}`,
-            },
+            { idempotencyKey: `release-v2-${row.id}` },
           );
-
           await this.paymentService.markTransferred(row.id, transfer.id);
         } catch (err) {
-          console.error('Release failed, will retry next run', row.id, err);
-
-          await this.paymentService.markBatchByBatchId(
-            batchId,
-            'pending_payout',
-          );
+          if (!submitted) {
+            // No transfer request was attempted. Safe to release our claim.
+            await this.paymentService.markBatchByBatchId(
+              batchId,
+              'pending_payout',
+            );
+            console.error('Connect release preflight failed', row.id, err);
+          } else {
+            // Stripe may already have sent the funds. Leave the DB claim intact.
+            // transfer.created webhook can reconcile; otherwise inspect Stripe.
+            console.error(
+              'Connect release requires reconciliation; do not retry blindly',
+              {
+                paymentId: row.id,
+                batchId,
+                error: err,
+              },
+            );
+          }
         }
       }
     } finally {
@@ -1231,17 +1608,31 @@ export class StripeService {
       );
     }
 
-    const gross: number = payment.amount_gross ?? payment.amount;
-    const refundAmount = amountCents ?? gross;
-    if (!gross || refundAmount <= 0 || refundAmount > gross) {
-      throw new BadRequestException('Invalid refund amount');
+    const gross = Number(payment.amount_gross ?? payment.amount);
+    const pi = await this.stripe.paymentIntents.retrieve(payment.paymentIntent);
+    const chargeId =
+      typeof pi.latest_charge === 'string'
+        ? pi.latest_charge
+        : pi.latest_charge?.id;
+    if (!chargeId)
+      throw new BadRequestException('Payment has no successful charge');
+    const charge = await this.stripe.charges.retrieve(chargeId);
+    const alreadyRefunded = charge.amount_refunded;
+    const refundable = charge.amount - alreadyRefunded;
+    const refundAmount = amountCents ?? refundable;
+    if (
+      !Number.isSafeInteger(gross) ||
+      gross !== charge.amount ||
+      !Number.isSafeInteger(refundAmount) ||
+      refundAmount <= 0 ||
+      refundAmount > refundable
+    ) {
+      throw new BadRequestException('Invalid refund amount or payment total');
     }
-
+    const refundKey = `refund-${payment.id}-${alreadyRefunded}-${refundAmount}`;
     const warnings: string[] = [];
 
-    // Old instant-split payments (destination charges) are reversed by the
-    // refund itself, so skip the manual reversal for them.
-    const pi = await this.stripe.paymentIntents.retrieve(payment.paymentIntent);
+    // Destination charges use Stripe's built-in reversal flags.
     const instantSplit = !!pi.transfer_data?.destination;
 
     if (instantSplit) {
@@ -1252,34 +1643,59 @@ export class StripeService {
       payment.providerTransferStatus === 'transferred' &&
       payment.stripeTransferId
     ) {
-      /*
-       * Held Connect transfers can be in the platform settlement currency
-       * (for example GBP), even when checkout was in USD. Therefore reversal
-       * amounts must be calculated from the actual Stripe Transfer, not from
-       * the USD provider_amount stored in our payment row.
-       */
-      try {
-        const transfer = await this.stripe.transfers.retrieve(
-          payment.stripeTransferId,
-        );
-
-        const refundRatio = refundAmount / gross;
-        const requestedReversal = Math.round(transfer.amount * refundRatio);
-        const remainingReversible = Math.max(
-          0,
-          transfer.amount - (transfer.amount_reversed ?? 0),
-        );
-        const reversalAmount = Math.min(requestedReversal, remainingReversible);
-
-        if (reversalAmount > 0) {
-          await this.stripe.transfers.createReversal(payment.stripeTransferId, {
-            amount: reversalAmount,
-            metadata: { payment_id: payment.id },
-          });
-        }
-      } catch (err) {
+      // The transfer may be GBP even though the original charge was USD.
+      // Its recorded checkout entitlement also captures refunds before release.
+      const transfer = await this.stripe.transfers.retrieve(
+        payment.stripeTransferId,
+      );
+      const originalProvider = gross - Number(payment.platform_fee_amount ?? 0);
+      const transferredEntitlement = Number(
+        transfer.metadata?.checkout_provider_amount ?? payment.provider_amount,
+      );
+      if (
+        !Number.isSafeInteger(originalProvider) ||
+        originalProvider <= 0 ||
+        !Number.isSafeInteger(transferredEntitlement) ||
+        transferredEntitlement <= 0 ||
+        transferredEntitlement > originalProvider
+      ) {
         throw new BadRequestException(
-          `Could not take the provider's share back (${err.message}). Nothing was refunded.`,
+          'Transfer entitlement requires manual reconciliation',
+        );
+      }
+      // Infer charge principal still outstanding when this transfer was made.
+      // The original data stores only minor-unit provider entitlement, so partial
+      // refund rounding can differ by one cent. Full refunds reverse all remaining.
+      const grossAtTransfer = Math.round(
+        (gross * transferredEntitlement) / originalProvider,
+      );
+      const refundedBeforeTransfer = gross - grossAtTransfer;
+      const targetRefundedAfterTransfer =
+        alreadyRefunded + refundAmount - refundedBeforeTransfer;
+      if (grossAtTransfer <= 0 || targetRefundedAfterTransfer < 0) {
+        throw new BadRequestException(
+          'Refund and transfer records require reconciliation',
+        );
+      }
+      const targetReversal =
+        refundAmount === refundable
+          ? transfer.amount
+          : Math.min(
+              transfer.amount,
+              Math.round(
+                (transfer.amount * targetRefundedAfterTransfer) /
+                  grossAtTransfer,
+              ),
+            );
+      const reversal = Math.max(
+        0,
+        targetReversal - (transfer.amount_reversed ?? 0),
+      );
+      if (reversal > 0) {
+        await this.stripe.transfers.createReversal(
+          payment.stripeTransferId,
+          { amount: reversal, metadata: { payment_id: payment.id } },
+          { idempotencyKey: `reverse-${refundKey}` },
         );
       }
     } else if (payment.providerTransferStatus === 'paid') {
@@ -1288,21 +1704,108 @@ export class StripeService {
       );
     }
 
-    await this.stripe.refunds.create({
-      payment_intent: payment.paymentIntent,
-      ...(amountCents ? { amount: amountCents } : {}),
-      ...(instantSplit
-        ? { reverse_transfer: true, refund_application_fee: true }
-        : {}),
-    });
+    await this.stripe.refunds.create(
+      {
+        payment_intent: payment.paymentIntent,
+        amount: refundAmount,
+        ...(instantSplit
+          ? { reverse_transfer: true, refund_application_fee: true }
+          : {}),
+      },
+      { idempotencyKey: refundKey },
+    );
 
     return { status: HttpStatus.OK, refunded: refundAmount, warnings };
   }
 
+  /**
+   * Get a provider share in the charge's real settlement currency.
+   * The input is always USD minor units, never GBP minor units.
+   */
+  private async settledShare(
+    chargeId: string,
+    providerAmount: number,
+    payment?: any,
+  ): Promise<{ currency: string; amount: number }> {
+    const charge = await this.stripe.charges.retrieve(chargeId, {
+      expand: ['balance_transaction'],
+    });
+    const bt = charge.balance_transaction;
+    if (!bt || typeof bt === 'string') {
+      throw new Error('Balance transaction not available for ' + chargeId);
+    }
+    if (
+      !charge.paid ||
+      !charge.captured ||
+      charge.disputed ||
+      charge.refunded ||
+      charge.currency !== CHECKOUT_CURRENCY ||
+      !Number.isSafeInteger(charge.amount) ||
+      charge.amount <= 0 ||
+      !Number.isSafeInteger(bt.amount) ||
+      bt.amount <= 0
+    ) {
+      throw new Error(
+        'Charge is not an eligible captured USD payment: ' + chargeId,
+      );
+    }
+    const share = this.nonnegativeInteger(providerAmount, 'provider_amount');
+    if (share <= 0 || share > charge.amount - charge.amount_refunded) {
+      throw new Error('Provider amount is invalid after refunds: ' + chargeId);
+    }
+    // Check refund webhook state against Stripe before moving money.
+    if (charge.amount_refunded > 0) {
+      const gross = this.nonnegativeInteger(
+        payment?.amount_gross,
+        'amount_gross',
+      );
+      const fee = this.nonnegativeInteger(
+        payment?.platform_fee_amount,
+        'platform_fee_amount',
+      );
+      if (
+        gross !== charge.amount ||
+        fee > gross ||
+        share !==
+          Math.round(((gross - fee) * (gross - charge.amount_refunded)) / gross)
+      ) {
+        throw new Error(
+          'Refund has not been reconciled with the provider payable: ' +
+            chargeId,
+        );
+      }
+    }
+    const amount = Math.round((bt.amount * share) / charge.amount);
+    if (!Number.isSafeInteger(amount) || amount <= 0 || amount > bt.amount) {
+      throw new Error('Invalid settled provider amount: ' + chargeId);
+    }
+    return { currency: bt.currency, amount };
+  }
+
+  private async getClaimedPayment(id: string, expectedChargeId: string) {
+    const found: any = await this.paymentService.getPaymentById(id);
+    const payment = found?.data;
+    if (
+      !payment ||
+      payment.status !== 'succeeded' ||
+      payment.providerTransferStatus !== 'payout_processing' ||
+      payment.chargeId !== expectedChargeId ||
+      payment.stripeTransferId ||
+      payment.stripePayoutIntentId ||
+      payment.stripePayoutId ||
+      payment.payoutIntentId
+    ) {
+      throw new Error('Payment is no longer eligible for payout: ' + id);
+    }
+    return payment;
+  }
+
   /** Manual trigger for testing. Refuses to run in production. */
   async runProviderPayoutsManually() {
-    if (process.env.NODE_ENV === 'production') {
-      throw new BadRequestException('Not available in production');
+    if (this.liveStripe || /^(sk|rk)_live_/.test(this.payoutsKey ?? '')) {
+      throw new BadRequestException(
+        'Not available in production or with live Stripe keys',
+      );
     }
     await this.releaseHeldConnectPayments();
     await this.runProviderPayouts();
@@ -1312,51 +1815,60 @@ export class StripeService {
   @Cron('0 9 * * 1') // every Monday 09:00 server time
   async runProviderPayouts() {
     if (this.configService.get<string>('ENABLE_PAYOUT_CRON') !== 'true') return;
-    if (this.payoutJobRunning) return;
+    if (
+      this.payoutJobRunning ||
+      !this.payoutsKey ||
+      !this.globalPayoutsAllowed()
+    )
+      return;
     this.payoutJobRunning = true;
 
     try {
       const financialAccount = this.configService.getOrThrow<string>(
         'FINANCIAL_ACCOUNT_ID',
       );
-      const currency = this.configService.getOrThrow<string>('PAYOUT_CURRENCY');
-      const minPayout = Number(
+      const currency = this.configService
+        .getOrThrow<string>('PAYOUT_CURRENCY')
+        .trim()
+        .toLowerCase();
+      if (!/^[a-z]{3}$/.test(currency))
+        throw new Error('Invalid PAYOUT_CURRENCY');
+      const minPayout = this.nonnegativeInteger(
         this.configService.get('MIN_PAYOUT_CENTS', 20000),
+        'MIN_PAYOUT_CENTS',
       );
-      const payoutFee = Number(this.configService.get('PAYOUT_FEE_CENTS', 0));
-      const holdDays = Number(this.configService.get('PAYOUT_HOLD_DAYS', 7));
-
-      // Rows: { id, serviceId, provider_amount } for payments awaiting payout
+      const payoutFee = this.nonnegativeInteger(
+        this.configService.get('PAYOUT_FEE_CENTS', 0),
+        'PAYOUT_FEE_CENTS',
+      );
+      const holdDays = this.nonnegativeInteger(
+        this.configService.get('PAYOUT_HOLD_DAYS', 7),
+        'PAYOUT_HOLD_DAYS',
+      );
       const pending =
         await this.paymentService.findPendingProviderPayouts(holdDays);
+      const byProvider = new Map<string, { id: string; chargeId: string }[]>();
 
-      const byProvider = new Map<
-        string,
-        { id: string; provider_amount: number }[]
-      >();
       for (const row of pending) {
-        if (!row.serviceId) continue;
+        if (!row.serviceId || !row.chargeId || !row.provider_amount) continue;
         const service = await this.serviceRepo.getServiceById({
           id: row.serviceId,
         });
         if (!service) continue;
         const list = byProvider.get(service.providerId) ?? [];
-        list.push({ id: row.id, provider_amount: row.provider_amount ?? 0 });
+        list.push({ id: row.id, chargeId: row.chargeId });
         byProvider.set(service.providerId, list);
       }
 
       for (const [providerId, rows] of byProvider) {
         try {
           const provider: any = await this.userRepo.findOneById(providerId);
-          if (!provider?.stripeRecipientAccountId) continue;
-          if (this.getProviderPayoutType(provider) !== 'global_payouts')
+          if (
+            !provider?.stripeRecipientAccountId ||
+            this.getProviderPayoutType(provider) !== 'global_payouts'
+          )
             continue;
-
-          const gross = rows.reduce((sum, r) => sum + r.provider_amount, 0);
-          const net = gross - payoutFee; // remove "- payoutFee" if you absorb the fee
-          if (gross < minPayout || net <= 0) continue; // keep accumulating
-
-          const { ready } = await this.getRecipientStatus(
+          const { ready, capability } = await this.getRecipientStatus(
             provider.stripeRecipientAccountId,
             this.toIso(provider.country),
           );
@@ -1369,7 +1881,7 @@ export class StripeService {
             'payout_processing',
           );
           if (claimed !== rows.length) {
-            // another run took some rows: release ours and skip this provider
+            // No Stripe request made; release only rows claimed by this batch.
             await this.paymentService.markBatchByBatchId(
               batchId,
               'pending_payout',
@@ -1377,7 +1889,43 @@ export class StripeService {
             continue;
           }
 
+          let submitted = false;
+          let intentId: string | undefined;
           try {
+            // Validate freshly claimed rows, not the stale initial query.
+            let gross = 0;
+            for (const row of rows) {
+              const payment = await this.getClaimedPayment(
+                row.id,
+                row.chargeId,
+              );
+              const settled = await this.settledShare(
+                row.chargeId,
+                payment.provider_amount,
+                payment,
+              );
+              if (settled.currency !== currency) {
+                throw new Error(
+                  'Settlement currency differs from PAYOUT_CURRENCY: ' +
+                    settled.currency,
+                );
+              }
+              gross += settled.amount;
+            }
+            if (!Number.isSafeInteger(gross))
+              throw new Error('Payout total exceeds safe integer range');
+            const net = gross - payoutFee;
+            if (gross < minPayout || net <= 0) {
+              await this.paymentService.markBatchByBatchId(
+                batchId,
+                'pending_payout',
+              );
+              continue; // accumulate until the minimum is reached
+            }
+
+            // Persisted batch UUID = the idempotency key. Do not generate a
+            // replacement after an uncertain request or failed database write.
+            submitted = true;
             const intent: any = await this.stripeV2(
               'POST',
               '/v2/money_management/payout_intents',
@@ -1385,46 +1933,77 @@ export class StripeService {
                 from: { financial_account: financialAccount, currency },
                 to: {
                   recipient: provider.stripeRecipientAccountId,
-                  // Cross-border wire countries must use the swift network explicitly,
-                  // otherwise Stripe looks for a capability that doesn't exist.
-                  ...(this.recipientCapability(this.toIso(provider.country)) ===
-                  'swift'
+                  ...(capability === 'swift' || capability === 'fps'
                     ? {
                         payout_method_options: {
-                          bank_account: { preferred_networks: ['swift'] },
+                          bank_account: { preferred_networks: [capability] },
                         },
                       }
                     : {}),
                 },
                 amount: { value: net, currency },
+                // Must be able to find a created intent in Stripe even if the
+                // database failed before the intent ID could be persisted.
                 description: `Ummah Connect earnings ${batchId}`,
               },
               batchId,
             );
+            if (!intent?.id)
+              throw new Error('Stripe did not return a payout intent ID');
+            const createdId: string = intent.id;
+            intentId = createdId;
+            // Save ID BEFORE confirming, so webhooks can correlate the payout.
+            await this.paymentService.setBatchPayout(batchId, createdId);
 
-            // UK cross-border payouts require confirmation
             if (
               intent.status === 'requires_action' &&
               intent.next_action?.type === 'confirm'
             ) {
-              await this.stripeV2(
-                'POST',
-                `/v2/money_management/payout_intents/${intent.id}/confirm`,
+              const live =
+                this.liveStripe || /^(sk|rk)_live_/.test(this.payoutsKey ?? '');
+              const fields = intent.next_action.confirm?.fields_to_review ?? [];
+              const cop = fields.includes('recipient_verification');
+              // Test-mode auto-confirm preserves the sandbox workflow. In live
+              // mode, review Stripe fees/FX/CoP in the Dashboard first.
+              if (!live && !cop) {
+                await this.stripeV2(
+                  'POST',
+                  `/v2/money_management/payout_intents/${intentId}/confirm`,
+                  undefined,
+                  `confirm-${batchId}`,
+                );
+              } else {
+                console.warn(
+                  'Payout requires operator review/confirmation',
+                  intentId,
+                  batchId,
+                  fields,
+                );
+              }
+            }
+            // Covers a webhook arriving before setBatchPayout finishes.
+            await this.reconcilePayoutIntent(createdId);
+          } catch (err) {
+            if (!submitted) {
+              await this.paymentService.markBatchByBatchId(
+                batchId,
+                'pending_payout',
+              );
+              console.error('Global Payouts preflight failed', providerId, err);
+            } else {
+              // Keep claimed rows locked, even when the Stripe response is
+              // unknown or DB persistence failed. Manually reconcile by
+              // intent ID or batch description before any retry.
+              console.error(
+                'Global payout requires reconciliation; do not resend',
+                {
+                  providerId,
+                  batchId,
+                  intentId,
+                  error: err,
+                },
               );
             }
-
-            await this.paymentService.setBatchPayout(batchId, intent.id);
-          } catch (err) {
-            console.error(
-              'Payout failed, will retry next run',
-              providerId,
-              err,
-            );
-            // release the rows so the next run picks them up again
-            await this.paymentService.markBatchByBatchId(
-              batchId,
-              'pending_payout',
-            );
           }
         } catch (err) {
           console.error(

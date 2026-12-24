@@ -1,4 +1,6 @@
 import {
+  BadRequestException,
+  ConflictException,
   HttpStatus,
   Injectable,
   NotFoundException,
@@ -17,6 +19,7 @@ import { StripeService } from '../common/stripe/stripe.service';
 export class UsersService {
   private readonly baseUrl;
   private readonly s3BucketUrl;
+
   constructor(
     private readonly userRepo: UserRepository,
     private readonly configService: ConfigService,
@@ -49,10 +52,7 @@ export class UsersService {
         users[0] instanceof UserEntity &&
         total
       ) {
-        return {
-          data: users,
-          meta: { total, limit, offset },
-        };
+        return { data: users, meta: { total, limit, offset } };
       }
       return { status: HttpStatus.NOT_FOUND, error: 'No users found' };
     } catch (e) {
@@ -86,10 +86,7 @@ export class UsersService {
         users[0] instanceof UserEntity &&
         total
       ) {
-        return {
-          data: users,
-          meta: { total, limit, offset },
-        };
+        return { data: users, meta: { total, limit, offset } };
       }
       return { status: HttpStatus.NOT_FOUND, error: 'No users found' };
     } catch (e) {
@@ -100,52 +97,30 @@ export class UsersService {
   async retrieveUser(id: string) {
     const user = await this.userRepo.findOneById(id);
     if (!user) {
-      return {
-        status: HttpStatus.NOT_FOUND,
-        error: 'User not found',
-      };
+      return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
     }
-
     await this.userRepo.retrieveUser(user);
     return user;
   }
 
   async updateUser(updateUserDto: UpdateUserDto) {
     const user = await this.userRepo.updateUser(updateUserDto);
+    if (!user) {
+      return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
+    }
     await this.streamService.upsertUser(
       user.id,
       user.name ?? user.email,
       user.role,
     );
-
-    // if (user.stripeCustomerId==null){
-    //   const customer: CreateCustomerDto = {
-    //     userId: user.id,
-    //     email: user.email,
-    //     name: user.name,
-    //   };
-    //   await this.stripeService.createCustomer(customer);
-    // }
-
-    if (!user) {
-      return {
-        status: HttpStatus.NOT_FOUND,
-        error: 'User not found',
-      };
-    }
-
     // TODO: Send email to user
-
     return user;
   }
 
   async getUser(id: string) {
     const user = await this.userRepo.findOneById(id);
     if (!user) {
-      return {
-        status: HttpStatus.NOT_FOUND,
-        error: 'User not found',
-      };
+      return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
     }
     return user;
   }
@@ -156,26 +131,18 @@ export class UsersService {
       if (!user) {
         return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
       }
-
       await this.userRepo.deleteCurrentUser(user.id);
       return user;
     } catch (error) {
-      return {
-        status: HttpStatus.INTERNAL_SERVER_ERROR,
-        error: error.message,
-      };
+      return { status: HttpStatus.INTERNAL_SERVER_ERROR, error: error.message };
     }
   }
 
   async deleteUser(id: string) {
     const user = await this.userRepo.findOneById(id);
     if (!user) {
-      return {
-        status: HttpStatus.NOT_FOUND,
-        error: 'User not found',
-      };
+      return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
     }
-
     await this.userRepo.deleteUser(user);
     return user;
   }
@@ -183,12 +150,8 @@ export class UsersService {
   async unblockUser(id: string) {
     const user = await this.userRepo.findOneById(id);
     if (!user) {
-      return {
-        status: HttpStatus.NOT_FOUND,
-        error: 'User not found',
-      };
+      return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
     }
-
     await this.userRepo.unblockUser(user);
     return user;
   }
@@ -196,12 +159,8 @@ export class UsersService {
   async forceDeleteUser(id: string) {
     const user = await this.userRepo.findOneById(id);
     if (!user) {
-      return {
-        status: HttpStatus.NOT_FOUND,
-        error: 'User not found',
-      };
+      return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
     }
-
     await this.userRepo.forceDelete(user);
     return user;
   }
@@ -209,79 +168,65 @@ export class UsersService {
   async changeStatus(id: string, status: boolean) {
     try {
       const user = await this.userRepo.changeStatus(id, status);
-
       if (!user) {
-        return {
-          status: HttpStatus.NOT_FOUND,
-          error: 'User not found',
-        };
+        return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
       }
-      return {
-        status: HttpStatus.OK,
-      };
+      return { status: HttpStatus.OK };
     } catch (error) {
-      return {
-        status: HttpStatus.INTERNAL_SERVER_ERROR,
-        error: error.message,
-      };
+      return { status: HttpStatus.INTERNAL_SERVER_ERROR, error: error.message };
     }
   }
 
-  // async changeRole(id: string, role: UserRole) {
-  //   const user = await this.userRepo.changeRole(id, role);
-  //     if (!user) {
-  //       return {
-  //         status: HttpStatus.NOT_FOUND,
-  //         error: 'Provider not found',
-  //       };
-  //     }
-  //   return {
-  //     status: HttpStatus.OK,
-  //   };
-  // }
-
+  /**
+   * A BUSINESS_ADMIN must have a successfully created/validated payout account.
+   * The role is not modified on account creation failure. Completing bank/KYC
+   * onboarding is separate and StripeService checks readiness before checkout.
+   */
   async changeRole(id: string, role: UserRole) {
-    const user = await this.userRepo.findOneById(id);
-    if (!user) {
-      return {
-        status: HttpStatus.NOT_FOUND,
-        error: 'Provider not found',
-      };
-    }
+    let user = await this.userRepo.findOneById(id);
+    if (!user) throw new NotFoundException('User not found');
 
-    if (
-      role === UserRole.BUSINESS_ADMIN &&
-      !user.stripeConnectAccountId &&
-      !user.stripeRecipientAccountId
-    ) {
-      try {
-        const result: any = await this.stripeService.createConnectedAccount(
-          user.id,
+    if (role === UserRole.BUSINESS_ADMIN) {
+      // Call even if an account ID already exists: StripeService reuses and
+      // validates existing accounts. The 'none' route means not set up yet.
+      const result = await this.stripeService.createConnectedAccount(id);
+      const accountId =
+        result.payoutType === 'connect'
+          ? result.stripeConnectAccountId
+          : result.recipientAccountId;
+
+      if (!accountId) {
+        throw new BadRequestException(
+          'Unable to create provider payout account',
         );
+      }
 
-        if (result.payoutType === 'connect') {
-          user.stripeConnectAccountId = result.stripeConnectAccountId;
-        } else if (result.payoutType === 'global_payouts') {
-          user.stripeRecipientAccountId = result.recipientAccountId;
-        }
-      } catch (e) {
-        // Role change still goes through. Provider sees "payouts not available yet"
-        // and can set up payouts later from the dashboard.
-        console.error('Payout account setup failed for', user.id, e.message);
+      // StripeService persists the ID. Reload to avoid saving a stale entity
+      // over the newly created payout account.
+      user = await this.userRepo.findOneById(id);
+      if (!user) throw new NotFoundException('User not found');
+
+      const savedType = this.stripeService.getProviderPayoutType(user);
+      const savedId =
+        savedType === 'connect'
+          ? user.stripeConnectAccountId
+          : user.stripeRecipientAccountId;
+      if (savedType !== result.payoutType || savedId !== accountId) {
+        throw new ConflictException(
+          'Payout account could not be verified in the database',
+        );
       }
     }
 
     user.role = role;
     await this.userRepo.save(user);
-
-    return { status: HttpStatus.OK };
+    return { status: HttpStatus.OK, message: 'User role updated successfully' };
   }
 
   async changePassword(
     dto: ChangePasswordDtoNoOTP,
   ): Promise<{ message: string }> {
     const { id, oldPassword, newPassword } = dto;
-
     const user = await this.userRepo.findOneById(id);
     if (!user) throw new NotFoundException('User not found');
 
@@ -290,29 +235,19 @@ export class UsersService {
 
     user.password = newPassword;
     await user.hashPassword();
-    await this.userRepo.save(user); // ✅ now works
-
+    await this.userRepo.save(user);
     return { message: 'Password updated successfully' };
   }
 
   async updateCustomerId(id: string, stripeCustomerId: string) {
     try {
       const user = await this.userRepo.updateCustomerId(id, stripeCustomerId);
-
       if (!user) {
-        return {
-          status: HttpStatus.NOT_FOUND,
-          error: 'User not found',
-        };
+        return { status: HttpStatus.NOT_FOUND, error: 'User not found' };
       }
-      return {
-        status: HttpStatus.OK,
-      };
+      return { status: HttpStatus.OK };
     } catch (error) {
-      return {
-        status: HttpStatus.INTERNAL_SERVER_ERROR,
-        error: error.message,
-      };
+      return { status: HttpStatus.INTERNAL_SERVER_ERROR, error: error.message };
     }
   }
 }
