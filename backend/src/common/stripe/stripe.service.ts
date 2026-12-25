@@ -119,10 +119,6 @@ export class StripeService {
       this.configService.get<string>('CONNECT_HOLD_ENABLED') === 'true';
   }
 
-  // ---------------------------------------------------------------------------
-  // Helpers: country + payout routing
-  // ---------------------------------------------------------------------------
-
   /** "Egypt" -> "EG". Throws if the stored country name isn't recognised. */
   private toIso(countryName: string): string {
     const input = (countryName ?? '').trim();
@@ -137,11 +133,7 @@ export class StripeService {
     return iso;
   }
 
-  /**
-   * How a provider is paid, from the payout account they already have. There is no
-   * country list: Stripe decides the route when the account is created
-   * (see createConnectedAccount). 'none' means payout setup has not been done.
-   */
+
   getProviderPayoutType(provider: any): PayoutType {
     if (provider.stripeConnectAccountId && provider.stripeRecipientAccountId) {
       throw new ConflictException(
@@ -153,11 +145,6 @@ export class StripeService {
     return 'none';
   }
 
-  /**
-   * Query Stripe for country specs (cached for one hour) and the platform's
-   * transfer destinations. A matching spec only makes Connect a candidate.
-   * Actual account creation/capabilities are still validated by Stripe.
-   */
   private async connectCountrySupported(iso: string): Promise<boolean> {
     if (
       !this.countrySpecsCache ||
@@ -285,16 +272,12 @@ export class StripeService {
     return json as T;
   }
 
-  // ---------------------------------------------------------------------------
-  // Customers
-  // ---------------------------------------------------------------------------
 
   async createCustomer(customerRegisterDto: {
     userId: string;
     name: string;
     email: string;
   }) {
-    //need to remove any after updating common
     const user: any = await this.userService.getUser(
       customerRegisterDto.userId,
     );
@@ -313,14 +296,6 @@ export class StripeService {
     return { status: HttpStatus.OK };
   }
 
-  // ---------------------------------------------------------------------------
-  // Provider payout accounts (Connect OR Global Payouts recipient)
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Automatically pick a payout route without a manually maintained country list.
-   * Never treat an existing account as an invitation to create a second account.
-   */
   async createConnectedAccount(providerId: string) {
     if (this.accountSetupInProgress.has(providerId)) {
       throw new ConflictException('Payout setup is already in progress');
@@ -620,10 +595,7 @@ export class StripeService {
     );
   }
 
-  /**
-   * Returns a Stripe-hosted onboarding URL. Links are single-use and short-lived,
-   * so call this only when the provider clicks the button.
-   */
+
   async generateOnboardingLink(providerId: string) {
     const provider: any = await this.userRepo.findOneById(providerId);
     if (!provider) throw new BadRequestException('Provider not found');
@@ -740,10 +712,6 @@ export class StripeService {
     );
     return { ready: !!capability, capability };
   }
-
-  // ---------------------------------------------------------------------------
-  // Checkout
-  // ---------------------------------------------------------------------------
 
   async createCheckout(createCheckoutDto: {
     userId: string;
@@ -1092,10 +1060,6 @@ export class StripeService {
     return price;
   }
 
-  // ---------------------------------------------------------------------------
-  // Webhooks (v1: payments)
-  // ---------------------------------------------------------------------------
-
   async stripeWebhook({
     rawBody,
     signature,
@@ -1427,11 +1391,7 @@ export class StripeService {
     return { status: HttpStatus.OK };
   }
 
-  /**
-   * Fetch current Stripe status instead of trusting event order. Never reset an
-   * ambiguous, canceled or failed payout to pending automatically. Resolve or
-   * retry the SAME PayoutIntent in Stripe when appropriate.
-   */
+
   private async reconcilePayoutIntent(payoutIntentId: string) {
     const intent: any = await this.stripeV2(
       'GET',
@@ -1457,20 +1417,8 @@ export class StripeService {
     return intent;
   }
 
-  // ---------------------------------------------------------------------------
-  // Scheduled payouts for Global Payouts providers
-  // Requires @nestjs/schedule (ScheduleModule.forRoot()). Set
-  // ENABLE_PAYOUT_CRON=true on ONE instance only, to avoid double payouts.
-  // ---------------------------------------------------------------------------
 
-  // ---------------------------------------------------------------------------
-  // Held payments for Connect providers (UK / US)
-  // Only used when CONNECT_HOLD_ENABLED=true. Runs daily: after the hold period,
-  // the provider's share is transferred to their Stripe account.
-  // Hold days: CONNECT_HOLD_DAYS, falling back to PAYOUT_HOLD_DAYS (default 7).
-  // ---------------------------------------------------------------------------
-
-  @Cron('0 9 * * *') // every day 09:00 server time
+  @Cron('0 9 * * *')
   async releaseHeldConnectPayments() {
     if (this.configService.get<string>('ENABLE_PAYOUT_CRON') !== 'true') return;
     if (this.releaseJobRunning) return;
@@ -1961,20 +1909,44 @@ export class StripeService {
             ) {
               const live =
                 this.liveStripe || /^(sk|rk)_live_/.test(this.payoutsKey ?? '');
-              const fields = intent.next_action.confirm?.fields_to_review ?? [];
+              const autoConfirm =
+                this.configService.get<string>(
+                  'PAYOUT_AUTO_CONFIRM',
+                  'false',
+                ) === 'true';
+
+              const reviewFields = intent.next_action.confirm?.fields_to_review;
+              const fields: unknown[] = Array.isArray(reviewFields)
+                ? reviewFields
+                : [];
               const cop = fields.includes('recipient_verification');
-              // Test-mode auto-confirm preserves the sandbox workflow. In live
-              // mode, review Stripe fees/FX/CoP in the Dashboard first.
-              if (!live && !cop) {
+              const unknownReview =
+                (reviewFields != null && !Array.isArray(reviewFields)) ||
+                (live && !Array.isArray(reviewFields)) ||
+                fields.some(
+                  (field) =>
+                    typeof field !== 'string' ||
+                    ![
+                      'estimated_fees',
+                      'fx_quote',
+                      'recipient_verification',
+                    ].includes(field),
+                );
+
+              // Live auto-confirm is opt-in. Keep PAYOUT_AUTO_CONFIRM=false
+              // until an approved fee/FX review policy is implemented.
+              // Never acknowledge a CoP result or unknown review automatically.
+              if (!cop && !unknownReview && (!live || autoConfirm)) {
                 await this.stripeV2(
                   'POST',
                   `/v2/money_management/payout_intents/${intentId}/confirm`,
                   undefined,
                   `confirm-${batchId}`,
                 );
+                console.log('Payout confirmed:', intentId);
               } else {
                 console.warn(
-                  'Payout requires operator review/confirmation',
+                  'Payout requires administrator review',
                   intentId,
                   batchId,
                   fields,
