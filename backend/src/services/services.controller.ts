@@ -14,7 +14,11 @@ import { Public } from '../auth/decorator/public.decorator';
 import { UserRole } from 'src/users/entities/abstract.user.entity';
 import { ServiceService } from './services.service';
 import { ServiceDetailService } from './service.detail.service';
-import { ApproveServiceDto, CreateServiceDto, UpdateServiceDto } from './dto/service.dto';
+import {
+  ApproveServiceDto,
+  CreateServiceDto,
+  UpdateServiceDto,
+} from './dto/service.dto';
 
 @Controller('service')
 export class ServiceController {
@@ -114,7 +118,7 @@ export class ServiceController {
     return this.serviceDetailService.findOneDetailBySlug({ slug });
   }
 
-  @Roles([UserRole.ADMIN, UserRole.ROOT])
+  @Roles([UserRole.ADMIN, UserRole.ROOT, UserRole.BUSINESS_ADMIN])
   @Patch(':id')
   async update(
     @Param('id') id: string,
