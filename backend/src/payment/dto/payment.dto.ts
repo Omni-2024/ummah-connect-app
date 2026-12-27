@@ -1,9 +1,20 @@
 import { IsString } from 'class-validator';
-import { CreateReviewDto } from '../../review/dto/review.dto';
 import { PartialType } from '@nestjs/mapped-types';
-import { Column } from 'typeorm';
-
-export  class CreatePaymentDto {
+export type ProviderTransferStatus =
+  | 'pending'
+  | 'transferred'
+  | 'pending_payout'
+  | 'payout_processing'
+  | 'paid'
+  | 'payout_failed';
+export type RefundStatus =
+  | 'none'
+  | 'processing'
+  | 'partially_refunded'
+  | 'refunded'
+  | 'failed';
+export type PaymentPayoutType = 'connect' | 'global_payouts';
+export class CreatePaymentDto {
   userId?: string;
   serviceId?: string;
   serviceName?: string;
@@ -15,16 +26,12 @@ export  class CreatePaymentDto {
   amount: number;
   chargeId: string;
 }
-
-export type ProviderTransferStatus =
-  | 'pending'            // Connect: waiting for Stripe's automatic transfer
-  | 'transferred'        // Connect: transfer done
-  | 'pending_payout'     // Global Payouts: waiting for the weekly payout job
-  | 'payout_processing'  // Global Payouts: batch created, payout sent to Stripe
-  | 'paid'               // Global Payouts: Stripe confirmed the payout
-  | 'payout_failed';     // Global Payouts: payout failed, needs attention
-
-export  class GetPaymentResponseDto {
+export class UpdatePaymentDto extends PartialType(CreatePaymentDto) {
+  @IsString()
+  id: string;
+}
+export class GetPaymentResponseDto {
+  id?: string;
   userId?: string;
   serviceId?: string;
   serviceName?: string;
@@ -40,15 +47,15 @@ export  class GetPaymentResponseDto {
   amount_gross?: number;
   provider_amount?: number;
   platform_fee_amount?: number;
-  stripeTransferId: string;
-  providerTransferStatus: ProviderTransferStatus;
-  providerTransferredAt: Date;
+  stripeTransferId?: string;
+  providerTransferStatus?: ProviderTransferStatus;
+  providerTransferredAt?: Date;
+  customerPaidAt?: Date;
+  payoutEligibleAt?: Date;
+  refundEligibleUntil?: Date;
+  currency?: string;
+  payoutType?: PaymentPayoutType;
+  providerIdAtPurchase?: string;
+  reviewRequired?: boolean;
 }
-
-export class UpdatePaymentDto extends PartialType(CreatePaymentDto) {
-  @IsString()
-  id: string;
-}
-export class UpsertPaymentDto extends PartialType(GetPaymentResponseDto) {
-}
-
+export class UpsertPaymentDto extends PartialType(GetPaymentResponseDto) {}

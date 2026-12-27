@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   ConflictException,
+  ForbiddenException,
   ServiceUnavailableException,
   forwardRef,
   HttpStatus,
@@ -132,7 +133,6 @@ export class StripeService {
     }
     return iso;
   }
-
 
   getProviderPayoutType(provider: any): PayoutType {
     if (provider.stripeConnectAccountId && provider.stripeRecipientAccountId) {
@@ -271,7 +271,6 @@ export class StripeService {
     }
     return json as T;
   }
-
 
   async createCustomer(customerRegisterDto: {
     userId: string;
@@ -595,7 +594,6 @@ export class StripeService {
     );
   }
 
-
   async generateOnboardingLink(providerId: string) {
     const provider: any = await this.userRepo.findOneById(providerId);
     if (!provider) throw new BadRequestException('Provider not found');
@@ -806,6 +804,7 @@ export class StripeService {
 
     const metadata = {
       type: 'service',
+      provider_id: provider.id,
       service_id: createCheckoutDto.serviceId,
       user_id: createCheckoutDto.userId,
       service_name: productName,
@@ -818,6 +817,8 @@ export class StripeService {
           ? 'true'
           : 'false',
     };
+
+    paymentIntentData.metadata = metadata;
 
     const lineItems = [
       {
@@ -887,7 +888,7 @@ export class StripeService {
     return { status: HttpStatus.BAD_REQUEST, error: 'Invalid mode' };
   }
 
-  async sessionStatus(sessionStatus: { sessionId: string }) {
+  async sessionStatus(sessionStatus: { sessionId: string; actorId?: string }) {
     const session = await this.stripe.checkout.sessions.retrieve(
       sessionStatus.sessionId,
     );
@@ -895,6 +896,8 @@ export class StripeService {
     const serviceId = session.metadata?.service_id ?? null;
     const userId = session.metadata?.user_id ?? null;
     const serviceName = session.metadata?.service_name ?? null;
+    if (!sessionStatus.actorId || userId !== sessionStatus.actorId)
+      throw new ForbiddenException();
 
     switch (session.payment_status) {
       case 'paid': {
@@ -990,20 +993,49 @@ export class StripeService {
 
     const price = this.calculatePrice(service);
 
-    // NOTE: this mobile flow still has no provider split. Apply the same
-    // connect / global_payouts logic as createCheckout if it is used for services.
-    const paymentIntent = await this.stripe.paymentIntents.create({
-      amount: Math.round(price * 100),
+    const amount = Math.round(price * 100);
+    if (!Number.isSafeInteger(amount) || amount <= 0)
+      throw new BadRequestException('Invalid price');
+    const metadata: Record<string, string> = {
+      service_id: service.id,
+      user_id: user.id,
+      service_name: service.title,
+      purchaseType: String(createPaymentIntentDto.purchaseType),
+    };
+    const split: Stripe.PaymentIntentCreateParams = {
+      amount,
       currency: CHECKOUT_CURRENCY,
       customer: stripeCustomerId,
       payment_method_types: ['card'],
-      metadata: {
-        service_id: service.id,
-        user_id: user.id,
-        service_name: service.title,
-        purchaseType: PurchaseType.SINGLE,
-      },
-    });
+      metadata,
+    };
+    if (createPaymentIntentDto.purchaseType === PurchaseType.SINGLE) {
+      const provider: any = await this.userService.getUser(service.providerId);
+      const payoutType = this.getProviderPayoutType(provider);
+      if (
+        payoutType === 'none' ||
+        !(await this.checkConnectedAccountStatus(provider.id)).ready
+      )
+        throw new BadRequestException('Provider payout setup incomplete');
+      if (payoutType === 'global_payouts') this.assertGlobalPayoutsAllowed();
+      const fee = Math.round(amount * this.commissionPercentage);
+      Object.assign(metadata, {
+        type: 'service',
+        provider_id: provider.id,
+        payout_type: payoutType,
+        funds_held: String(
+          payoutType === 'global_payouts' || this.holdConnectFunds,
+        ),
+        amount_gross: String(amount),
+        provider_amount: String(amount - fee),
+        platform_fee_amount: String(fee),
+      });
+      if (payoutType === 'connect' && !this.holdConnectFunds) {
+        split.application_fee_amount = fee;
+        split.transfer_data = { destination: provider.stripeConnectAccountId };
+      }
+    }
+    const paymentIntent = await this.stripe.paymentIntents.create(split);
 
     return paymentIntent;
   }
@@ -1083,242 +1115,122 @@ export class StripeService {
     switch (event.type) {
       case 'charge.succeeded': {
         const charge = event.data.object as Stripe.Charge;
-        const payment_method_details =
-          charge.payment_method_details as Stripe.Charge.PaymentMethodDetails;
-
-        const upsertPaymentDto: UpsertPaymentDto = {
-          chargeId: charge.id,
-          amount: charge.amount,
-          paymentIntent: charge.payment_intent as string,
-          paymentMethod: charge.payment_method as string,
-          last4: payment_method_details.card?.last4 as string,
-          receiptUrl: charge.receipt_url as string,
-          status: charge.status,
-        };
-
-        const upsertPayment =
-          await this.paymentService.upsertPayment(upsertPaymentDto);
-
-        if (
-          upsertPayment.status === HttpStatus.OK ||
-          upsertPayment.status === HttpStatus.CREATED
-        ) {
-          console.log('Payment upserted (charge.succeeded)');
-        } else {
-          console.error('Payment upsert failed (charge.succeeded)');
-        }
-
+        const piId =
+          typeof charge.payment_intent === 'string'
+            ? charge.payment_intent
+            : charge.payment_intent?.id;
+        if (!piId || !charge.paid || !charge.captured) break;
+        const pi = await this.stripe.paymentIntents.retrieve(piId);
+        if (pi.status !== 'succeeded') break;
+        await this.persistSuccessfulPayment(
+          pi,
+          charge,
+          pi.metadata,
+          new Date(event.created * 1000),
+        );
         break;
       }
-
+      case 'payment_intent.succeeded': {
+        const pi = event.data.object as Stripe.PaymentIntent;
+        const chargeId =
+          typeof pi.latest_charge === 'string'
+            ? pi.latest_charge
+            : pi.latest_charge?.id;
+        if (!chargeId) throw new Error('Successful intent missing charge');
+        const charge = await this.stripe.charges.retrieve(chargeId);
+        await this.persistSuccessfulPayment(
+          pi,
+          charge,
+          pi.metadata,
+          new Date(event.created * 1000),
+        );
+        break;
+      }
       case 'checkout.session.completed': {
         const session = event.data.object as Stripe.Checkout.Session;
-        const payment_intent =
+        const piId =
           typeof session.payment_intent === 'string'
             ? session.payment_intent
             : session.payment_intent?.id;
-        if (!payment_intent || session.payment_status !== 'paid') break;
-        const metadata = session.metadata;
-        const current: any =
-          await this.paymentService.getByPaymentIntent(payment_intent);
-        const hasPayoutState = [
-          'pending_payout',
-          'payout_processing',
-          'transferred',
-          'paid',
-          'payout_failed',
-        ].includes(current?.providerTransferStatus);
-
-        const amountGross = Number(
-          metadata?.amount_gross || session.amount_total,
+        if (!piId || session.payment_status !== 'paid') break;
+        const pi = await this.stripe.paymentIntents.retrieve(piId);
+        const chargeId =
+          typeof pi.latest_charge === 'string'
+            ? pi.latest_charge
+            : pi.latest_charge?.id;
+        if (!chargeId) throw new Error('Checkout missing successful charge');
+        const charge = await this.stripe.charges.retrieve(chargeId);
+        // Checkout-only metadata is supported for older sessions. Charge creation
+        // is a fallback for automatically captured card checkout, not updatedAt.
+        await this.persistSuccessfulPayment(
+          pi,
+          charge,
+          { ...session.metadata, ...pi.metadata },
+          new Date(charge.created * 1000),
         );
-        const providerAmount = Number(metadata?.provider_amount);
-        const platformFeeAmount = Number(metadata?.platform_fee_amount);
-        if (
-          ![amountGross, providerAmount, platformFeeAmount].every(
-            Number.isSafeInteger,
-          ) ||
-          amountGross <= 0 ||
-          providerAmount < 0 ||
-          platformFeeAmount < 0 ||
-          providerAmount + platformFeeAmount !== amountGross
-        ) {
-          throw new BadRequestException('Invalid checkout payment amounts');
-        }
-
-        const upsertPaymentDto: UpsertPaymentDto = {
-          userId: metadata?.user_id,
-          serviceId: metadata?.service_id,
-          serviceName: metadata?.service_name,
-          paymentIntent: payment_intent,
-          amount_gross: amountGross,
-          // A retried checkout webhook must not undo a partial refund or
-          // reset a processing/paid/transferred payment to pending.
-          ...(current?.provider_amount == null
-            ? { provider_amount: providerAmount }
-            : {}),
-          platform_fee_amount: platformFeeAmount,
-          ...(!hasPayoutState &&
-          current?.status !== 'refunded' &&
-          (metadata?.funds_held === 'true' ||
-            metadata?.payout_type === 'global_payouts')
-            ? { providerTransferStatus: 'pending_payout' as const }
-            : {}),
-        };
-
-        const upsertPayment =
-          await this.paymentService.upsertPayment(upsertPaymentDto);
-
-        if (
-          upsertPayment.status === HttpStatus.OK ||
-          upsertPayment.status === HttpStatus.CREATED
-        ) {
-          console.log('Payment upserted (checkout.session.completed)');
-        } else {
-          throw new ServiceUnavailableException(
-            'Payment persistence failed; Stripe should retry the webhook',
-          );
-        }
-
         break;
       }
-
-      // !Only for the mobile app payments
-      case 'payment_intent.succeeded': {
-        const paymentIntent = event.data.object as Stripe.PaymentIntent;
-        const charge = event.data.object as unknown as Stripe.Charge;
-
-        const metadata = paymentIntent.metadata;
-
-        if (
-          !metadata?.user_id ||
-          !metadata?.service_id ||
-          !metadata?.service_name
-        ) {
-          console.error(
-            'Required metadata is missing, skipping payment upsert.',
-          );
-          break;
-        }
-
-        const upsertPaymentDto: UpsertPaymentDto = {
-          paymentIntent: charge.payment_intent as string,
-          chargeId: paymentIntent.id,
-          userId: metadata.user_id,
-          serviceId: metadata.service_id,
-          serviceName: metadata.service_name,
-          status: 'succeeded',
-        };
-
-        const upsertPayment =
-          await this.paymentService.upsertPayment(upsertPaymentDto);
-
-        if (
-          upsertPayment.status === HttpStatus.OK ||
-          upsertPayment.status === HttpStatus.CREATED
-        ) {
-          console.log('Payment upserted (payment_intent.succeeded)');
-        } else {
-          console.error('Payment upsert failed (payment_intent.succeeded)');
-        }
-
+      case 'charge.refunded':
+      case 'refund.created':
+      case 'refund.updated':
+      case 'refund.failed': {
+        const object = event.data.object as Stripe.Charge | Stripe.Refund;
+        const piId =
+          typeof object.payment_intent === 'string'
+            ? object.payment_intent
+            : object.payment_intent?.id;
+        if (!piId) break;
+        const refund = event.type.startsWith('refund.')
+          ? (object as Stripe.Refund)
+          : undefined;
+        await this.syncRefunds(
+          piId,
+          refund?.status === 'succeeded'
+            ? new Date(event.created * 1000)
+            : undefined,
+          refund?.id,
+        );
         break;
       }
-
-      case 'charge.refunded': {
-        const charge = event.data.object as Stripe.Charge;
-        if (!charge.payment_intent) break;
-        const paymentIntentId = charge.payment_intent as string;
-
-        const row: any =
-          await this.paymentService.getByPaymentIntent(paymentIntentId);
-        if (!row) break;
-
-        if (charge.refunded) {
-          // Fully refunded: the payout jobs skip anything that is not 'succeeded'
-          await this.paymentService.upsertPayment({
-            paymentIntent: paymentIntentId,
-            status: 'refunded',
-          });
-        } else if (
-          row.providerTransferStatus === 'pending_payout' &&
-          row.amount_gross
-        ) {
-          // Partly refunded while still held: the provider is paid their share
-          // of what is left. Always computed from the original amounts, so
-          // several partial refunds stay correct.
-          const original = row.amount_gross - (row.platform_fee_amount ?? 0);
-          const remaining =
-            (charge.amount - charge.amount_refunded) / charge.amount;
-          await this.paymentService.upsertPayment({
-            paymentIntent: paymentIntentId,
-            provider_amount: Math.round(original * remaining),
-          });
-        }
-
-        if (
-          ['payout_processing', 'paid'].includes(row.providerTransferStatus)
-        ) {
-          // Provider was already paid by bank transfer: needs manual follow-up
-          console.error(
-            'REFUND AFTER PAYOUT - manual action needed',
-            paymentIntentId,
-            row.id,
-          );
-        }
-        break;
-      }
-
       case 'transfer.created': {
         const transfer = event.data.object as Stripe.Transfer;
-        // Recover a successful held transfer even if the job crashed before its DB update.
-        if (transfer.metadata?.payment_id) {
-          const found: any = await this.paymentService.getPaymentById(
-            transfer.metadata.payment_id,
-          );
-          const row = found?.data;
-          const sourceId =
-            typeof transfer.source_transaction === 'string'
-              ? transfer.source_transaction
-              : transfer.source_transaction?.id;
-          if (
-            !row ||
-            row.chargeId !== sourceId ||
-            (row.stripeTransferId && row.stripeTransferId !== transfer.id)
-          ) {
-            console.error(
-              'Held Connect transfer requires reconciliation',
-              transfer.id,
-            );
-            break;
-          }
-          if (
-            row.providerTransferStatus === 'payout_processing' ||
-            row.providerTransferStatus === 'transferred'
-          ) {
-            await this.paymentService.markTransferred(row.id, transfer.id);
-          } else {
-            console.error(
-              'Unexpected payment state for Stripe transfer',
-              row.id,
-              transfer.id,
-            );
-          }
+        const sourceId =
+          typeof transfer.source_transaction === 'string'
+            ? transfer.source_transaction
+            : transfer.source_transaction?.id;
+        if (!sourceId) break;
+        const row = await this.paymentService.getByCharge(sourceId);
+        if (!row) {
+          // Destination transfer can precede payment webhook. Retry only relevant charges.
+          const charge = await this.stripe.charges.retrieve(sourceId);
+          if (charge.payment_intent)
+            throw new Error('Payment not yet persisted; retry transfer');
           break;
         }
-        const sourceTransaction = transfer.source_transaction as string | null;
-
-        if (!sourceTransaction) {
-          break;
-        }
-
-        await this.paymentService.upsertPayment({
-          chargeId: sourceTransaction,
-          stripeTransferId: transfer.id,
-          providerTransferStatus: 'transferred',
-          providerTransferredAt: new Date(transfer.created * 1000),
-        });
-
+        if (
+          transfer.metadata?.payment_id &&
+          transfer.metadata.payment_id !== row.id
+        )
+          throw new Error('Transfer metadata does not match payment');
+        const service =
+          row.serviceId &&
+          (await this.serviceRepo.getServiceById({ id: row.serviceId }));
+        const owner =
+          row.providerIdAtPurchase ?? (service && service.providerId);
+        const provider: any = owner && (await this.userRepo.findOneById(owner));
+        const destination =
+          typeof transfer.destination === 'string'
+            ? transfer.destination
+            : transfer.destination?.id;
+        if (!provider || destination !== provider.stripeConnectAccountId)
+          throw new Error('Transfer destination needs reconciliation');
+        await this.paymentService.markTransferred(
+          row.id,
+          transfer.id,
+          new Date(transfer.created * 1000),
+          transfer.amount,
+          transfer.currency,
+        );
         break;
       }
 
@@ -1331,6 +1243,166 @@ export class StripeService {
     return {
       status: HttpStatus.OK,
     };
+  }
+
+  private async persistSuccessfulPayment(
+    pi: Stripe.PaymentIntent,
+    charge: Stripe.Charge,
+    metadata: Stripe.Metadata,
+    paidAt: Date,
+  ) {
+    if (
+      pi.status !== 'succeeded' ||
+      !charge.paid ||
+      !charge.captured ||
+      charge.status !== 'succeeded'
+    )
+      return;
+    const data: UpsertPaymentDto = {
+      paymentIntent: pi.id,
+      chargeId: charge.id,
+      status: 'succeeded',
+      amount: charge.amount,
+      currency: charge.currency,
+      customerPaidAt: paidAt,
+
+      paymentMethod: charge.payment_method ?? undefined,
+
+      last4: charge.payment_method_details?.card?.last4 ?? undefined,
+
+      receiptUrl: charge.receipt_url ?? undefined,
+      userId: metadata.user_id,
+      serviceId: metadata.service_id,
+      serviceName: metadata.service_name,
+    };
+    const gross = Number(metadata.amount_gross);
+    const providerAmount = Number(metadata.provider_amount);
+    const fee = Number(metadata.platform_fee_amount);
+    const route = metadata.payout_type;
+    if (route === 'connect' || route === 'global_payouts') {
+      if (
+        ![gross, providerAmount, fee].every(Number.isSafeInteger) ||
+        gross !== charge.amount ||
+        gross <= 0 ||
+        fee < 0 ||
+        providerAmount < 0 ||
+        providerAmount + fee !== gross
+      )
+        throw new Error('Invalid checkout accounting metadata');
+      const providerId = metadata.provider_id;
+      // Legacy sessions without owner snapshot are not automatically released.
+      // A service may have been reassigned since checkout.
+
+      const hold = this.nonnegativeInteger(
+        route === 'connect'
+          ? this.configService.get(
+              'CONNECT_HOLD_DAYS',
+              this.configService.get('PAYOUT_HOLD_DAYS', 7),
+            )
+          : this.configService.get('PAYOUT_HOLD_DAYS', 7),
+        'hold days',
+      );
+      const refundDays = this.nonnegativeInteger(
+        this.configService.get('REFUND_WINDOW_DAYS', 7),
+        'REFUND_WINDOW_DAYS',
+      );
+      const held = metadata.funds_held === 'true' || route === 'global_payouts';
+      Object.assign(data, {
+        amount_gross: gross,
+        provider_amount: providerAmount,
+        platform_fee_amount: fee,
+        payoutType: route,
+        ...(providerId ? { providerIdAtPurchase: providerId } : {}),
+        payoutEligibleAt: new Date(
+          paidAt.getTime() + (held ? hold : 0) * 86400000,
+        ),
+        refundEligibleUntil: new Date(paidAt.getTime() + refundDays * 86400000),
+        providerTransferStatus: held ? 'pending_payout' : 'pending',
+        ...(!providerId ? { reviewRequired: true } : {}),
+      });
+    }
+    const result = await this.paymentService.upsertPayment(data);
+    if (result.status !== HttpStatus.OK && result.status !== HttpStatus.CREATED)
+      throw new Error('Payment persistence failed; retry webhook');
+    // A refund may have occurred before the first success event arrived.
+    if (charge.amount_refunded || charge.refunded)
+      await this.syncRefunds(pi.id);
+  }
+
+  private async syncRefunds(
+    piId: string,
+    confirmedAt?: Date,
+    confirmedRefundId?: string,
+    expectedRefundId?: string,
+  ) {
+    await this.paymentService.reconcileRefunds(piId, async (row) => {
+      let refunded = 0,
+        pending = 0,
+        failed = false,
+        confirmed = false,
+        foundExpected = !expectedRefundId;
+      for await (const refund of this.stripe.refunds.list({
+        payment_intent: piId,
+        limit: 100,
+      })) {
+        if (refund.id === expectedRefundId) foundExpected = true;
+        if (refund.status === 'succeeded') {
+          refunded += refund.amount;
+          if (refund.id === confirmedRefundId) confirmed = true;
+        } else if (refund.status === 'failed' || refund.status === 'canceled')
+          failed = true;
+        else pending += refund.amount; // pending, requires_action, unknown: fail closed
+      }
+      if (!foundExpected)
+        throw new Error(
+          'Submitted refund not yet visible; keep claim for reconciliation',
+        );
+      const gross = row.amount_gross ?? row.amount ?? 0;
+      if (gross <= 0 || refunded + pending > gross)
+        throw new Error('Refund amounts require reconciliation');
+      const status = pending
+        ? 'processing'
+        : refunded === gross
+          ? 'refunded'
+          : refunded > 0
+            ? 'partially_refunded'
+            : failed
+              ? 'failed'
+              : 'none';
+      const patch: any = {
+        refundedAmount: refunded,
+        pendingRefundAmount: pending,
+        refundStatus: status,
+        status: refunded === gross ? 'refunded' : 'succeeded',
+      };
+      if (
+        confirmed &&
+        confirmedAt &&
+        (!row.refundedAt || confirmedAt > row.refundedAt)
+      )
+        patch.refundedAt = confirmedAt;
+      if (
+        row.providerTransferStatus === 'pending_payout' &&
+        row.amount_gross &&
+        row.platform_fee_amount != null
+      )
+        patch.provider_amount = Math.round(
+          ((row.amount_gross - row.platform_fee_amount) * (gross - refunded)) /
+            gross,
+        );
+      // A failed refund after an external reversal, or dashboard refund after
+      // payout/while claiming, requires operator reconciliation.
+      if (
+        (failed &&
+          ['transferred', 'paid'].includes(row.providerTransferStatus)) ||
+        ((refunded > row.refundedAmount || pending > row.pendingRefundAmount) &&
+          (row.providerTransferStatus === 'payout_processing' ||
+            (['transferred', 'paid'].includes(row.providerTransferStatus) &&
+              !row.refundOperationId)))
+      )
+        patch.reviewRequired = true;
+      return patch;
+    });
   }
 
   // ---------------------------------------------------------------------------
@@ -1385,20 +1457,47 @@ export class StripeService {
         'v2.money_management.payout_intent.requires_action',
       ].includes(event.type)
     ) {
-      await this.reconcilePayoutIntent(payoutIntentId);
+      await this.reconcilePayoutIntent(
+        payoutIntentId,
+        event.type.endsWith('.posted')
+          ? this.parseEventDate(event.created)
+          : undefined,
+      );
     }
 
     return { status: HttpStatus.OK };
   }
 
+  private parseEventDate(value: unknown): Date | undefined {
+    const d =
+      typeof value === 'number'
+        ? new Date(value * 1000)
+        : typeof value === 'string'
+          ? new Date(value)
+          : undefined;
+    return d && Number.isFinite(d.getTime()) ? d : undefined;
+  }
 
-  private async reconcilePayoutIntent(payoutIntentId: string) {
+  private async reconcilePayoutIntent(payoutIntentId: string, postedAt?: Date) {
     const intent: any = await this.stripeV2(
       'GET',
       `/v2/money_management/payout_intents/${payoutIntentId}`,
     );
     if (intent.status === 'posted') {
-      await this.paymentService.markBatchByPayoutIntent(payoutIntentId, 'paid');
+      const confirmedAmount =
+        Number.isSafeInteger(intent.amount?.value) &&
+        typeof intent.amount?.currency === 'string'
+          ? {
+              value: intent.amount.value,
+              currency: intent.amount.currency.toLowerCase(),
+            }
+          : undefined;
+      await this.paymentService.markBatchByPayoutIntent(
+        payoutIntentId,
+        'paid',
+        postedAt,
+        confirmedAmount,
+      );
     } else if (
       intent.status === 'canceled' ||
       (intent.status === 'requires_action' &&
@@ -1417,7 +1516,6 @@ export class StripeService {
     return intent;
   }
 
-
   @Cron('0 9 * * *')
   async releaseHeldConnectPayments() {
     if (this.configService.get<string>('ENABLE_PAYOUT_CRON') !== 'true') return;
@@ -1435,13 +1533,15 @@ export class StripeService {
         await this.paymentService.findPendingProviderPayouts(holdDays);
 
       for (const row of pending) {
-        if (!row.serviceId || !row.chargeId || !row.provider_amount) continue;
-        const service = await this.serviceRepo.getServiceById({
-          id: row.serviceId,
-        });
-        if (!service) continue;
+        if (
+          !row.providerIdAtPurchase ||
+          !row.chargeId ||
+          !row.provider_amount ||
+          row.payoutType !== 'connect'
+        )
+          continue;
         const provider: any = await this.userRepo.findOneById(
-          service.providerId,
+          row.providerIdAtPurchase,
         );
         if (
           !provider?.stripeConnectAccountId ||
@@ -1506,7 +1606,13 @@ export class StripeService {
             },
             { idempotencyKey: `release-v2-${row.id}` },
           );
-          await this.paymentService.markTransferred(row.id, transfer.id);
+          await this.paymentService.markTransferred(
+            row.id,
+            transfer.id,
+            new Date(transfer.created * 1000),
+            transfer.amount,
+            transfer.currency,
+          );
         } catch (err) {
           if (!submitted) {
             // No transfer request was attempted. Safe to release our claim.
@@ -1540,130 +1646,190 @@ export class StripeService {
   // Connect, then refunds the customer. Held payments are simply refunded.
   // ---------------------------------------------------------------------------
 
-  async adminRefund(paymentId: string, amountCents?: number) {
-    const found: any = await this.paymentService.getPaymentById(paymentId);
-    const payment = found?.data;
-    if (!payment) throw new BadRequestException('Payment not found');
-    if (!payment.paymentIntent) {
-      throw new BadRequestException('Payment has no Stripe payment');
-    }
-    if (payment.status === 'refunded') {
-      throw new BadRequestException('Payment is already fully refunded');
-    }
-    if (payment.providerTransferStatus === 'payout_processing') {
-      throw new BadRequestException(
-        'A payout that includes this payment is in progress. Try again when it finishes.',
+  async adminRefund(
+    paymentId: string,
+    amountCents?: number,
+    operationId: string = randomUUID(),
+  ) {
+    if (!(await this.paymentService.claimRefund(paymentId, operationId)))
+      throw new ConflictException(
+        'Payment unavailable for refund; verify status or reconcile existing operation',
       );
-    }
-
-    const gross = Number(payment.amount_gross ?? payment.amount);
-    const pi = await this.stripe.paymentIntents.retrieve(payment.paymentIntent);
-    const chargeId =
-      typeof pi.latest_charge === 'string'
-        ? pi.latest_charge
-        : pi.latest_charge?.id;
-    if (!chargeId)
-      throw new BadRequestException('Payment has no successful charge');
-    const charge = await this.stripe.charges.retrieve(chargeId);
-    const alreadyRefunded = charge.amount_refunded;
-    const refundable = charge.amount - alreadyRefunded;
-    const refundAmount = amountCents ?? refundable;
-    if (
-      !Number.isSafeInteger(gross) ||
-      gross !== charge.amount ||
-      !Number.isSafeInteger(refundAmount) ||
-      refundAmount <= 0 ||
-      refundAmount > refundable
-    ) {
-      throw new BadRequestException('Invalid refund amount or payment total');
-    }
-    const refundKey = `refund-${payment.id}-${alreadyRefunded}-${refundAmount}`;
-    const warnings: string[] = [];
-
-    // Destination charges use Stripe's built-in reversal flags.
-    const instantSplit = !!pi.transfer_data?.destination;
-
-    if (instantSplit) {
-      warnings.push(
-        'Old instant-split payment: the provider share and the commission were reversed by the refund.',
+    let submitted = false;
+    try {
+      const found: any = await this.paymentService.getPaymentById(paymentId);
+      const payment = found?.data;
+      if (!payment?.paymentIntent)
+        throw new BadRequestException('Payment has no Stripe payment');
+      const gross = Number(payment.amount_gross ?? payment.amount);
+      const pi = await this.stripe.paymentIntents.retrieve(
+        payment.paymentIntent,
       );
-    } else if (
-      payment.providerTransferStatus === 'transferred' &&
-      payment.stripeTransferId
-    ) {
-      // The transfer may be GBP even though the original charge was USD.
-      // Its recorded checkout entitlement also captures refunds before release.
-      const transfer = await this.stripe.transfers.retrieve(
-        payment.stripeTransferId,
-      );
-      const originalProvider = gross - Number(payment.platform_fee_amount ?? 0);
-      const transferredEntitlement = Number(
-        transfer.metadata?.checkout_provider_amount ?? payment.provider_amount,
-      );
+      const chargeId =
+        typeof pi.latest_charge === 'string'
+          ? pi.latest_charge
+          : pi.latest_charge?.id;
+      if (!chargeId)
+        throw new BadRequestException('Payment has no successful charge');
+      const charge = await this.stripe.charges.retrieve(chargeId);
       if (
-        !Number.isSafeInteger(originalProvider) ||
-        originalProvider <= 0 ||
-        !Number.isSafeInteger(transferredEntitlement) ||
-        transferredEntitlement <= 0 ||
-        transferredEntitlement > originalProvider
+        !charge.paid ||
+        !charge.captured ||
+        charge.disputed ||
+        pi.status !== 'succeeded'
+      )
+        throw new BadRequestException('Charge is not eligible for refund');
+      // Also inspect pending refunds directly, including external Dashboard activity.
+      let stripeRefunded = 0;
+      for await (const r of this.stripe.refunds.list({
+        payment_intent: pi.id,
+        limit: 100,
+      })) {
+        if (r.status === 'succeeded') stripeRefunded += r.amount;
+        else if (!['failed', 'canceled'].includes(r.status ?? ''))
+          throw new ConflictException('Existing refund in progress');
+      }
+      if (stripeRefunded !== charge.amount_refunded)
+        throw new ConflictException('Refund totals require reconciliation');
+      const alreadyRefunded = stripeRefunded;
+      const refundable = charge.amount - alreadyRefunded;
+      const refundAmount = amountCents ?? refundable;
+      if (
+        !Number.isSafeInteger(gross) ||
+        gross !== charge.amount ||
+        !Number.isSafeInteger(refundAmount) ||
+        refundAmount <= 0 ||
+        refundAmount > refundable
       ) {
-        throw new BadRequestException(
-          'Transfer entitlement requires manual reconciliation',
-        );
+        throw new BadRequestException('Invalid refund amount or payment total');
       }
-      // Infer charge principal still outstanding when this transfer was made.
-      // The original data stores only minor-unit provider entitlement, so partial
-      // refund rounding can differ by one cent. Full refunds reverse all remaining.
-      const grossAtTransfer = Math.round(
-        (gross * transferredEntitlement) / originalProvider,
-      );
-      const refundedBeforeTransfer = gross - grossAtTransfer;
-      const targetRefundedAfterTransfer =
-        alreadyRefunded + refundAmount - refundedBeforeTransfer;
-      if (grossAtTransfer <= 0 || targetRefundedAfterTransfer < 0) {
-        throw new BadRequestException(
-          'Refund and transfer records require reconciliation',
+      const refundKey = `refund-${payment.id}-${operationId}`;
+      const warnings: string[] = [];
+
+      // Destination charges use Stripe's built-in reversal flags.
+      const instantSplit = !!pi.transfer_data?.destination;
+
+      if (instantSplit) {
+        warnings.push(
+          'Destination charge: refund requests transfer and application-fee reversal.',
         );
-      }
-      const targetReversal =
-        refundAmount === refundable
-          ? transfer.amount
-          : Math.min(
-              transfer.amount,
-              Math.round(
-                (transfer.amount * targetRefundedAfterTransfer) /
-                  grossAtTransfer,
-              ),
-            );
-      const reversal = Math.max(
-        0,
-        targetReversal - (transfer.amount_reversed ?? 0),
-      );
-      if (reversal > 0) {
-        await this.stripe.transfers.createReversal(
+      } else if (
+        payment.providerTransferStatus === 'transferred' &&
+        payment.stripeTransferId
+      ) {
+        // The transfer may be GBP even though the original charge was USD.
+        // Its recorded checkout entitlement also captures refunds before release.
+        const transfer = await this.stripe.transfers.retrieve(
           payment.stripeTransferId,
-          { amount: reversal, metadata: { payment_id: payment.id } },
-          { idempotencyKey: `reverse-${refundKey}` },
+        );
+        const originalProvider =
+          gross - Number(payment.platform_fee_amount ?? 0);
+        const transferredEntitlement = Number(
+          transfer.metadata?.checkout_provider_amount ??
+            payment.provider_amount,
+        );
+        if (
+          !Number.isSafeInteger(originalProvider) ||
+          originalProvider <= 0 ||
+          !Number.isSafeInteger(transferredEntitlement) ||
+          transferredEntitlement <= 0 ||
+          transferredEntitlement > originalProvider
+        ) {
+          throw new BadRequestException(
+            'Transfer entitlement requires manual reconciliation',
+          );
+        }
+        // Infer charge principal still outstanding when this transfer was made.
+        // The original data stores only minor-unit provider entitlement, so partial
+        // refund rounding can differ by one cent. Full refunds reverse all remaining.
+        const grossAtTransfer = Math.round(
+          (gross * transferredEntitlement) / originalProvider,
+        );
+        const refundedBeforeTransfer = gross - grossAtTransfer;
+        const targetRefundedAfterTransfer =
+          alreadyRefunded + refundAmount - refundedBeforeTransfer;
+        if (grossAtTransfer <= 0 || targetRefundedAfterTransfer < 0) {
+          throw new BadRequestException(
+            'Refund and transfer records require reconciliation',
+          );
+        }
+        const targetReversal =
+          refundAmount === refundable
+            ? transfer.amount
+            : Math.min(
+                transfer.amount,
+                Math.round(
+                  (transfer.amount * targetRefundedAfterTransfer) /
+                    grossAtTransfer,
+                ),
+              );
+        const reversal = Math.max(
+          0,
+          targetReversal - (transfer.amount_reversed ?? 0),
+        );
+        if (reversal > 0) {
+          submitted = true;
+          await this.stripe.transfers.createReversal(
+            payment.stripeTransferId,
+            { amount: reversal, metadata: { payment_id: payment.id } },
+            { idempotencyKey: `reverse-${refundKey}` },
+          );
+        }
+      } else if (payment.providerTransferStatus === 'paid') {
+        warnings.push(
+          'The provider was already paid by bank transfer. Recover their share manually.',
         );
       }
-    } else if (payment.providerTransferStatus === 'paid') {
-      warnings.push(
-        'The provider was already paid by bank transfer. Recover their share manually.',
+
+      submitted = true;
+      const refund = await this.stripe.refunds.create(
+        {
+          payment_intent: payment.paymentIntent,
+          amount: refundAmount,
+          metadata: {
+            payment_id: payment.id,
+            refund_operation_id: operationId,
+          },
+          ...(instantSplit
+            ? { reverse_transfer: true, refund_application_fee: true }
+            : {}),
+        },
+        { idempotencyKey: refundKey },
       );
+
+      await this.syncRefunds(
+        payment.paymentIntent,
+        undefined,
+        undefined,
+        refund.id,
+      );
+      await this.paymentService.finishRefund(
+        paymentId,
+        operationId,
+        refund.status === 'failed' ||
+          refund.status === 'canceled' ||
+          payment.providerTransferStatus === 'paid' ||
+          (payment.providerTransferStatus === 'transferred' &&
+            refund.status !== 'succeeded'),
+      );
+      return {
+        status: HttpStatus.OK,
+        refundId: refund.id,
+        refundStatus: refund.status,
+        requestedAmount: refundAmount,
+        warnings,
+      };
+    } catch (err) {
+      if (!submitted)
+        await this.paymentService.finishRefund(paymentId, operationId);
+      else
+        console.error('Refund requires reconciliation; claim retained', {
+          paymentId,
+          operationId,
+          err,
+        });
+      throw err;
     }
-
-    await this.stripe.refunds.create(
-      {
-        payment_intent: payment.paymentIntent,
-        amount: refundAmount,
-        ...(instantSplit
-          ? { reverse_transfer: true, refund_application_fee: true }
-          : {}),
-      },
-      { idempotencyKey: refundKey },
-    );
-
-    return { status: HttpStatus.OK, refunded: refundAmount, warnings };
   }
 
   /**
@@ -1696,6 +1862,18 @@ export class StripeService {
       throw new Error(
         'Charge is not an eligible captured USD payment: ' + chargeId,
       );
+    }
+    const piId =
+      typeof charge.payment_intent === 'string'
+        ? charge.payment_intent
+        : charge.payment_intent?.id;
+    if (!piId) throw new Error('Missing payment intent');
+    for await (const r of this.stripe.refunds.list({
+      payment_intent: piId,
+      limit: 100,
+    })) {
+      if (!['succeeded', 'failed', 'canceled'].includes(r.status ?? ''))
+        throw new Error('Refund pending; do not release funds');
     }
     const share = this.nonnegativeInteger(providerAmount, 'provider_amount');
     if (share <= 0 || share > charge.amount - charge.amount_refunded) {
@@ -1738,6 +1916,9 @@ export class StripeService {
       payment.status !== 'succeeded' ||
       payment.providerTransferStatus !== 'payout_processing' ||
       payment.chargeId !== expectedChargeId ||
+      payment.refundOperationId ||
+      payment.pendingRefundAmount ||
+      payment.reviewRequired ||
       payment.stripeTransferId ||
       payment.stripePayoutIntentId ||
       payment.stripePayoutId ||
@@ -1798,14 +1979,16 @@ export class StripeService {
       const byProvider = new Map<string, { id: string; chargeId: string }[]>();
 
       for (const row of pending) {
-        if (!row.serviceId || !row.chargeId || !row.provider_amount) continue;
-        const service = await this.serviceRepo.getServiceById({
-          id: row.serviceId,
-        });
-        if (!service) continue;
-        const list = byProvider.get(service.providerId) ?? [];
+        if (
+          !row.providerIdAtPurchase ||
+          !row.chargeId ||
+          !row.provider_amount ||
+          row.payoutType !== 'global_payouts'
+        )
+          continue;
+        const list = byProvider.get(row.providerIdAtPurchase) ?? [];
         list.push({ id: row.id, chargeId: row.chargeId });
-        byProvider.set(service.providerId, list);
+        byProvider.set(row.providerIdAtPurchase, list);
       }
 
       for (const [providerId, rows] of byProvider) {
@@ -1842,6 +2025,7 @@ export class StripeService {
           try {
             // Validate freshly claimed rows, not the stale initial query.
             let gross = 0;
+            const shares: { id: string; amount: number }[] = [];
             for (const row of rows) {
               const payment = await this.getClaimedPayment(
                 row.id,
@@ -1859,6 +2043,7 @@ export class StripeService {
                 );
               }
               gross += settled.amount;
+              shares.push({ id: row.id, amount: settled.amount });
             }
             if (!Number.isSafeInteger(gross))
               throw new Error('Payout total exceeds safe integer range');
@@ -1869,6 +2054,23 @@ export class StripeService {
                 'pending_payout',
               );
               continue; // accumulate until the minimum is reached
+            }
+
+            // Allocate the batch fee deterministically in settlement minor units.
+            let cumulative = 0,
+              allocated = 0;
+            for (const share of shares) {
+              cumulative += share.amount;
+              const target = Number(
+                (BigInt(cumulative) * BigInt(net)) / BigInt(gross),
+              );
+              await this.paymentService.recordPlannedPayout(
+                share.id,
+                batchId,
+                target - allocated,
+                currency,
+              );
+              allocated = target;
             }
 
             // Persisted batch UUID = the idempotency key. Do not generate a

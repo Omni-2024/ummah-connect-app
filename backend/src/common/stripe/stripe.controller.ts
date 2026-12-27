@@ -6,81 +6,142 @@ import {
   Post,
   Query,
   Req,
+  BadRequestException,
+  ForbiddenException,
 } from '@nestjs/common';
 import type { RawBodyRequest } from '@nestjs/common';
+import type { Request } from 'express';
 import { StripeService } from './stripe.service';
 import { Public } from '../../auth/decorator/public.decorator';
 import { Roles } from '../../auth/decorator/role.decorator';
 import { UserRole } from '../../users/entities/abstract.user.entity';
 import { CreateCheckoutDto, CreateCustomerDto } from './dto/strip.dto';
-
-// Platform admin role(s) allowed to refund. Do NOT use BUSINESS_ADMIN: that is the
-// provider role, and providers must not be able to refund payments.
-// Replace UserRole.ADMIN with the role your admin panel uses.
-const REFUND_ROLES = [UserRole.ADMIN];
+import * as paymentAccess from '../../payment/payment-access';
+const REFUND_ROLES = [UserRole.ADMIN, UserRole.ROOT];
+const BUYER_ROLES = [UserRole.USER, UserRole.BUSINESS_ADMIN];
 
 @Controller('stripe')
 export class StripeController {
   constructor(private readonly stripeService: StripeService) {}
 
+  @Roles(BUYER_ROLES)
   @Post()
-  async createCustomer(@Body() createCustomer: CreateCustomerDto) {
-    return await this.stripeService.createCustomer(createCustomer);
+  async createCustomer(
+    @Req() req: paymentAccess.AuthRequest,
+    @Body() dto: CreateCustomerDto,
+  ) {
+    paymentAccess.own(req, dto.userId);
+    return this.stripeService.createCustomer(dto);
   }
 
-  // Creates a Connect account OR a Global Payouts recipient, based on the provider's country
   @Roles([UserRole.BUSINESS_ADMIN])
   @Post('create-connected-account')
-  async createConnectedAccount(@Body() body: { providerId: string }) {
-    return await this.stripeService.createConnectedAccount(body.providerId);
+  async createConnectedAccount(
+    @Req() req: paymentAccess.AuthRequest,
+    @Body() body: { providerId: string },
+  ) {
+    const user = paymentAccess.own(req, body.providerId);
+    if (user.role !== UserRole.BUSINESS_ADMIN) throw new ForbiddenException();
+    return this.stripeService.createConnectedAccount(user.id);
   }
 
-  // Stripe-hosted onboarding URL (Connect or recipient). Call only when the provider clicks.
   @Roles([UserRole.BUSINESS_ADMIN])
   @Get('onboarding-link')
-  async generateOnboardingLink(@Query('accountId') accountId: string) {
-    return await this.stripeService.generateOnboardingLink(accountId);
+  async generateOnboardingLink(
+    @Req() req: paymentAccess.AuthRequest,
+    @Query('accountId') accountId: string,
+  ) {
+    const user = paymentAccess.own(req, accountId);
+    if (user.role !== UserRole.BUSINESS_ADMIN) throw new ForbiddenException();
+    return this.stripeService.generateOnboardingLink(user.id);
   }
 
-  // Returns { payoutType, ready, chargesEnabled, payoutsEnabled } - gate the admin panel on `ready`
   @Roles([UserRole.BUSINESS_ADMIN])
   @Get('connected-account-status')
-  async checkConnectedAccountStatus(@Query('accountId') accountId: string) {
-    return await this.stripeService.checkConnectedAccountStatus(accountId);
+  async checkConnectedAccountStatus(
+    @Req() req: paymentAccess.AuthRequest,
+    @Query('accountId') accountId: string,
+  ) {
+    const user = paymentAccess.own(req, accountId);
+    if (user.role !== UserRole.BUSINESS_ADMIN) throw new ForbiddenException();
+    return this.stripeService.checkConnectedAccountStatus(user.id);
   }
 
-  @Roles([UserRole.USER, UserRole.BUSINESS_ADMIN])
+  @Roles(BUYER_ROLES)
   @Post('create-checkout-session')
   async createCheckout(
+    @Req() req: paymentAccess.AuthRequest,
     @Body()
-    createCheckoutDto: {
+    dto: {
       userId: string;
       serviceId: string;
       mode: 'embedded' | 'hosted';
       platform?: string;
     },
   ) {
-    return await this.stripeService.createCheckout(createCheckoutDto);
+    paymentAccess.own(req, dto.userId);
+    return this.stripeService.createCheckout(dto);
   }
 
-  @Roles([UserRole.USER, UserRole.BUSINESS_ADMIN])
+  @Roles(BUYER_ROLES)
   @Get('session-status')
-  async sessionStatus(@Query('sessionId') sessionId: string) {
-    return await this.stripeService.sessionStatus({ sessionId: sessionId });
+  async sessionStatus(
+    @Req() req: paymentAccess.AuthRequest,
+    @Query('sessionId') sessionId: string,
+  ) {
+    return this.stripeService.sessionStatus({
+      sessionId,
+      actorId: paymentAccess.actor(req).id,
+    });
   }
 
-  @Roles([UserRole.USER, UserRole.BUSINESS_ADMIN])
+  @Roles(BUYER_ROLES)
   @Post('create-payment-intent')
-  async createPaymentIntent(@Body() createPaymentIntentDto: CreateCheckoutDto) {
-    return await this.stripeService.createPaymentIntent(createPaymentIntentDto);
+  async createPaymentIntent(
+    @Req() req: paymentAccess.AuthRequest,
+    @Body() dto: CreateCheckoutDto,
+  ) {
+    paymentAccess.own(req, dto.userId);
+    return this.stripeService.createPaymentIntent(dto);
   }
 
-  // Admin refund / cancel, full or partial, for both payout routes.
-  // Body: { paymentId: string, amount?: number }  (amount in cents; omit for a full refund)
   @Roles(REFUND_ROLES)
   @Post('admin/refund')
-  async adminRefund(@Body() body: { paymentId: string; amount?: number }) {
-    return await this.stripeService.adminRefund(body.paymentId, body.amount);
+  async adminRefund(
+    @Req() req: paymentAccess.AuthRequest,
+    @Body() body: { paymentId: string; amount?: number },
+    @Headers('idempotency-key') requestId?: string,
+  ) {
+    paymentAccess.admin(req);
+    if (
+      !body ||
+      typeof body.paymentId !== 'string' ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        body.paymentId,
+      )
+    )
+      throw new BadRequestException('Invalid paymentId');
+    if (
+      body.amount !== undefined &&
+      (!Number.isSafeInteger(body.amount) || body.amount <= 0)
+    )
+      throw new BadRequestException('Invalid refund amount (minor units)');
+    if (body.amount !== undefined && !requestId)
+      throw new BadRequestException(
+        'Idempotency-Key (UUID) required for partial refunds',
+      );
+    if (
+      requestId &&
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(
+        requestId,
+      )
+    )
+      throw new BadRequestException('Invalid idempotency key');
+    return this.stripeService.adminRefund(
+      body.paymentId,
+      body.amount,
+      requestId,
+    );
   }
 
   @Post('webhook')
@@ -89,26 +150,28 @@ export class StripeController {
     @Req() request: RawBodyRequest<Request>,
     @Headers('stripe-signature') signature: string,
   ) {
-    const rawBody = request.rawBody;
-    return await this.stripeService.stripeWebhook({ rawBody, signature });
+    return this.stripeService.stripeWebhook({
+      rawBody: request.rawBody,
+      signature,
+    });
   }
 
-  // Global Payouts (v2 thin events): payout posted / failed / cancelled
   @Post('webhook-v2')
   @Public()
   async stripeV2Webhook(
     @Req() request: RawBodyRequest<Request>,
     @Headers('stripe-signature') signature: string,
   ) {
-    const rawBody = request.rawBody;
-    return await this.stripeService.stripeV2Webhook({ rawBody, signature });
+    return this.stripeService.stripeV2Webhook({
+      rawBody: request.rawBody,
+      signature,
+    });
   }
 
-  // TEMPORARY TEST ENDPOINT - delete before deploying.
-  // Runs the Connect release job and the Global Payouts job once. Refuses to run in production.
-  @Post('test-run-payouts')
+  // @Roles(REFUND_ROLES)
   @Public()
+  @Post('test-run-payouts')
   async testRunPayouts() {
-    return await this.stripeService.runProviderPayoutsManually();
+    return this.stripeService.runProviderPayoutsManually();
   }
 }

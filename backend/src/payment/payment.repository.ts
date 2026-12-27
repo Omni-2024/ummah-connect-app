@@ -1,11 +1,11 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, ConflictException } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 
 import { PaymentEntity } from './payment.entity';
 import { Service } from '../services/entities/service.entity';
 import { UserEntity } from '../users/entities/user.entity';
 import { UserRole } from '../users/entities/abstract.user.entity';
-import { In, IsNull, LessThanOrEqual, Not, Repository } from 'typeorm';
+import { In, IsNull, LessThanOrEqual, MoreThan, Repository } from 'typeorm';
 import { ProviderTransferStatus } from './dto/payment.dto';
 
 export type AggregateArgs = {
@@ -69,14 +69,151 @@ export class PaymentRepository {
     return await this.getPaymentById(id);
   }
 
+  // All webhook merges use the same row lock. Success replays cannot reset
+  // payout state or overwrite refunded principal.
   async upsertPayment(
-    paymentData: Partial<PaymentEntity>,
+    data: Partial<PaymentEntity>,
   ): Promise<PaymentEntity | null> {
-    await this.paymentRepository.upsert(paymentData, ['paymentIntent']);
-    //
-    return await this.paymentRepository.findOne({
-      where: { paymentIntent: paymentData.paymentIntent },
+    if (!data.paymentIntent) throw new Error('Missing Stripe PaymentIntent ID');
+    return this.paymentRepository.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(PaymentEntity);
+      await repo
+        .createQueryBuilder()
+        .insert()
+        .values({ paymentIntent: data.paymentIntent })
+        .orIgnore()
+        .execute();
+      const row = await repo.findOneOrFail({
+        where: { paymentIntent: data.paymentIntent },
+        lock: { mode: 'pessimistic_write' },
+      });
+      const next = { ...data };
+      delete next.id;
+      delete next.paymentIntent;
+      // Keep historical immutable facts, and never reset the financial state.
+      const immutable = [
+        'customerPaidAt',
+        'payoutEligibleAt',
+        'refundEligibleUntil',
+        'providerIdAtPurchase',
+        'currency',
+        'payoutType',
+        'amount_gross',
+        'platform_fee_amount',
+        'userId',
+        'serviceId',
+        'chargeId',
+      ] as const;
+      for (const key of immutable) {
+        if (row[key] != null) {
+          if (key === 'chargeId' && next[key] && row[key] !== next[key])
+            throw new ConflictException('Conflicting successful charge');
+          delete next[key];
+        }
+      }
+      if (row.provider_amount != null) delete next.provider_amount;
+      if (row.reviewRequired) delete next.reviewRequired;
+      if (row.providerTransferStatus !== 'pending' || row.status === 'refunded')
+        delete next.providerTransferStatus;
+      if (
+        row.status === 'refunded' ||
+        (row.status === 'succeeded' && next.status !== 'refunded')
+      )
+        delete next.status;
+      if (Object.keys(next).length) await repo.update(row.id, next);
+      return repo.findOneBy({ id: row.id });
     });
+  }
+
+  async listScoped(
+    scope: {
+      userId?: string;
+      providerId?: string;
+      serviceId?: string;
+      id?: string;
+    },
+    limit = 20,
+    offset = 0,
+  ) {
+    const where: any = {};
+    if (scope.userId) where.userId = scope.userId;
+    if (scope.providerId) where.providerIdAtPurchase = scope.providerId;
+    if (scope.serviceId) where.serviceId = scope.serviceId;
+    if (scope.id) where.id = scope.id;
+    const [data, total] = await this.paymentRepository.findAndCount({
+      where,
+      order: { createdAt: 'DESC', id: 'DESC' },
+      take: limit,
+      skip: offset,
+    });
+    return { data, meta: { total, limit, offset } };
+  }
+
+  async claimRefund(id: string, operationId: string): Promise<boolean> {
+    return this.paymentRepository.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(PaymentEntity);
+      const result = await repo.update(
+        {
+          id,
+          status: 'succeeded',
+          refundOperationId: IsNull(),
+          pendingRefundAmount: 0,
+          reviewRequired: false,
+          providerTransferStatus: In([
+            'pending',
+            'pending_payout',
+            'transferred',
+            'paid',
+            'payout_failed',
+          ]),
+        },
+        { refundOperationId: operationId },
+      );
+      if (result.affected !== 1) return false;
+      // A previously submitted request ID may never be reused, even after the
+      // row's active claim is released. Duplicate requests roll back this claim.
+      const inserted = await manager.query(
+        'INSERT INTO "payment_refund_operation" ("id","payment_id") VALUES ($1,$2) ON CONFLICT DO NOTHING RETURNING "id"',
+        [operationId, id],
+      );
+      if (!inserted.length)
+        throw new ConflictException(
+          'Refund request ID already used; inspect current refund status',
+        );
+      return true;
+    });
+  }
+
+  async finishRefund(id: string, operationId: string, reviewRequired = false) {
+    await this.paymentRepository.update(
+      { id, refundOperationId: operationId },
+      {
+        refundOperationId: null as any,
+        ...(reviewRequired ? { reviewRequired: true } : {}),
+      },
+    );
+  }
+
+  // Fetch the current Stripe refund list while holding the same row lock so
+  // reordered webhook events cannot overwrite a newer snapshot.
+  async reconcileRefunds(
+    paymentIntent: string,
+    fetchSnapshot: (row: PaymentEntity) => Promise<Partial<PaymentEntity>>,
+  ) {
+    return this.paymentRepository.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(PaymentEntity);
+      const row = await repo.findOne({
+        where: { paymentIntent },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (!row) throw new Error('Payment missing; retry refund webhook');
+      const patch = await fetchSnapshot(row);
+      await repo.update(row.id, patch);
+    });
+  }
+
+  async getByCharge(chargeId: string) {
+    return this.paymentRepository.findOneBy({ chargeId });
   }
 
   async deletePayment(id: string): Promise<void> {
@@ -179,7 +316,7 @@ export class PaymentRepository {
       .andWhere('p.status = :ok', { ok: 'succeeded' });
 
     if (scope.mode === 'PROVIDER') {
-      baseQB.andWhere('s.provider_id = :providerId', {
+      baseQB.andWhere('p.providerIdAtPurchase = :providerId', {
         providerId: scope.providerId,
       });
     }
@@ -301,28 +438,58 @@ export class PaymentRepository {
    * Held payments (Connect and Global Payouts providers) that are past the hold
    * period. chargeId is needed by the Connect release job (source_transaction).
    */
-  async findPendingProviderPayouts(heldBefore: Date): Promise<PaymentEntity[]> {
+  async findPendingProviderPayouts(
+    _heldBefore: Date,
+  ): Promise<PaymentEntity[]> {
+    // Eligibility dates are frozen at checkout success; policy changes affect new payments only.
     return this.paymentRepository.find({
       where: {
         providerTransferStatus: 'pending_payout',
         status: 'succeeded',
-        provider_amount: Not(IsNull()),
-        createdAt: LessThanOrEqual(heldBefore),
+        provider_amount: MoreThan(0),
+        payoutEligibleAt: LessThanOrEqual(new Date()),
+        refundOperationId: IsNull(),
+        pendingRefundAmount: 0,
+        reviewRequired: false,
+        stripeTransferId: IsNull(),
+        stripePayoutIntentId: IsNull(),
       },
-      select: ['id', 'serviceId', 'provider_amount', 'chargeId', 'createdAt'],
+      select: [
+        'id',
+        'serviceId',
+        'provider_amount',
+        'chargeId',
+        'createdAt',
+        'providerIdAtPurchase',
+        'payoutType',
+      ],
     });
   }
 
-  /** Claims rows for a batch. Only rows still 'pending_payout' are claimed, so two runs can't take the same payment. */
   async markBatch(
     ids: string[],
     batchId: string,
     status: ProviderTransferStatus,
   ): Promise<number> {
-    if (!ids.length) return 0;
+    if (!ids.length || status !== 'payout_processing') return 0;
     const result = await this.paymentRepository.update(
-      { id: In(ids), providerTransferStatus: 'pending_payout' },
-      { providerTransferStatus: status, payoutBatchId: batchId },
+      {
+        id: In(ids),
+        providerTransferStatus: 'pending_payout',
+        status: 'succeeded',
+        refundOperationId: IsNull(),
+        pendingRefundAmount: 0,
+        reviewRequired: false,
+        provider_amount: MoreThan(0),
+        payoutEligibleAt: LessThanOrEqual(new Date()),
+        stripeTransferId: IsNull(),
+        stripePayoutIntentId: IsNull(),
+      },
+      {
+        providerTransferStatus: status,
+        payoutBatchId: batchId,
+        payoutInitiatedAt: new Date(),
+      },
     );
     return result.affected ?? 0;
   }
@@ -332,48 +499,135 @@ export class PaymentRepository {
     status: ProviderTransferStatus,
   ): Promise<void> {
     await this.paymentRepository.update(
-      { payoutBatchId: batchId },
+      { payoutBatchId: batchId, providerTransferStatus: 'payout_processing' },
       {
         providerTransferStatus: status,
-        // releasing a batch for retry clears its batch id
-        ...(status === 'pending_payout' ? { payoutBatchId: null as any } : {}),
+        ...(status === 'pending_payout'
+          ? {
+              payoutBatchId: null as any,
+              payoutInitiatedAt: null as any,
+              plannedPayoutAmount: null as any,
+              payoutCurrency: null as any,
+            }
+          : {}),
       },
     );
   }
 
   async setBatchPayout(batchId: string, payoutIntentId: string): Promise<void> {
     await this.paymentRepository.update(
-      { payoutBatchId: batchId },
+      { payoutBatchId: batchId, providerTransferStatus: 'payout_processing' },
       { stripePayoutIntentId: payoutIntentId },
     );
+  }
+
+  async recordPlannedPayout(
+    id: string,
+    batchId: string,
+    amount: number,
+    currency: string,
+  ) {
+    const updated = await this.paymentRepository.update(
+      {
+        id,
+        payoutBatchId: batchId,
+        providerTransferStatus: 'payout_processing',
+      },
+      {
+        plannedPayoutAmount: amount,
+        payoutCurrency: currency,
+      },
+    );
+    if (updated.affected !== 1) throw new Error('Payout claim lost');
   }
 
   async markBatchByPayoutIntent(
     payoutIntentId: string,
     status: ProviderTransferStatus,
+    postedAt?: Date,
+    confirmedAmount?: { value: number; currency: string },
   ): Promise<void> {
-    await this.paymentRepository.update(
-      { stripePayoutIntentId: payoutIntentId },
-      {
-        providerTransferStatus: status,
-        ...(status === 'paid'
-          ? { paidToProvider: true, providerTransferredAt: new Date() }
-          : {}),
-      },
-    );
+    await this.paymentRepository.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(PaymentEntity);
+      const rows = await repo.find({
+        where: { stripePayoutIntentId: payoutIntentId },
+      });
+      const amountsMatch =
+        !!confirmedAmount &&
+        rows.length > 0 &&
+        rows.every(
+          (r) =>
+            r.plannedPayoutAmount != null &&
+            r.payoutCurrency === confirmedAmount.currency,
+        ) &&
+        rows.reduce((sum, r) => sum + (r.plannedPayoutAmount ?? 0), 0) ===
+          confirmedAmount.value;
+      for (const entry of rows) {
+        const row = await repo.findOneOrFail({
+          where: { id: entry.id },
+          lock: { mode: 'pessimistic_write' },
+        });
+        if (row.stripePayoutIntentId !== payoutIntentId) continue;
+        if (row.providerTransferStatus === 'paid' && status !== 'paid') {
+          await repo.update(row.id, { reviewRequired: true });
+          continue;
+        }
+        if (status === 'paid') {
+          await repo.update(row.id, {
+            providerTransferStatus: 'paid',
+            paidToProvider: true,
+            payoutObservedAt: row.payoutObservedAt ?? new Date(),
+            ...(postedAt && !row.providerTransferredAt
+              ? {
+                  providerTransferredAt: postedAt,
+                  paidToProviderDate: postedAt,
+                }
+              : {}),
+            ...(amountsMatch
+              ? { actualPayoutAmount: row.plannedPayoutAmount }
+              : { reviewRequired: true }),
+          });
+        } else
+          await repo.update(row.id, {
+            providerTransferStatus: status,
+            reviewRequired: true,
+          });
+      }
+    });
   }
 
-  /** Connect release: provider share transferred to their Stripe account. */
-  async markTransferred(id: string, transferId: string): Promise<void> {
-    await this.paymentRepository.update(
-      { id },
-      {
+  async markTransferred(
+    id: string,
+    transferId: string,
+    created: Date,
+    amount: number,
+    currency: string,
+  ): Promise<void> {
+    await this.paymentRepository.manager.transaction(async (manager) => {
+      const repo = manager.getRepository(PaymentEntity);
+      const row = await repo.findOneOrFail({
+        where: { id },
+        lock: { mode: 'pessimistic_write' },
+      });
+      if (row.stripeTransferId && row.stripeTransferId !== transferId)
+        throw new ConflictException('Different transfer already recorded');
+      if (
+        !['pending', 'payout_processing', 'transferred'].includes(
+          row.providerTransferStatus,
+        )
+      )
+        throw new ConflictException('Unexpected transfer state');
+      await repo.update(id, {
         providerTransferStatus: 'transferred',
         stripeTransferId: transferId,
-        providerTransferredAt: new Date(),
+        providerTransferredAt: created,
+        paidToProviderDate: created,
         paidToProvider: true,
-      },
-    );
+        actualPayoutAmount: amount,
+        payoutCurrency: currency,
+        payoutObservedAt: row.payoutObservedAt ?? new Date(),
+      });
+    });
   }
 }
 

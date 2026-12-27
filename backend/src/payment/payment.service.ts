@@ -8,6 +8,7 @@ import {
   PaymentStatsQueryDto,
   ScopeType,
 } from './dto/payment-stats.dto';
+import { refundEligibility } from './payment-policy';
 import { ProviderTransferStatus, UpsertPaymentDto } from './dto/payment.dto';
 
 @Injectable()
@@ -378,13 +379,85 @@ export class PaymentService {
   markBatchByPayoutIntent(
     payoutIntentId: string,
     status: ProviderTransferStatus,
+    postedAt?: Date,
+    confirmedAmount?: { value: number; currency: string },
   ) {
-    return this.paymentRepo.markBatchByPayoutIntent(payoutIntentId, status);
+    return this.paymentRepo.markBatchByPayoutIntent(
+      payoutIntentId,
+      status,
+      postedAt,
+      confirmedAmount,
+    );
   }
-
-  /** Connect release: the provider share was transferred to their Stripe account. */
-  markTransferred(id: string, transferId: string) {
-    return this.paymentRepo.markTransferred(id, transferId);
+  markTransferred(
+    id: string,
+    transferId: string,
+    created: Date,
+    amount: number,
+    currency: string,
+  ) {
+    return this.paymentRepo.markTransferred(
+      id,
+      transferId,
+      created,
+      amount,
+      currency,
+    );
+  }
+  recordPlannedPayout(
+    id: string,
+    batchId: string,
+    amount: number,
+    currency: string,
+  ) {
+    return this.paymentRepo.recordPlannedPayout(id, batchId, amount, currency);
+  }
+  claimRefund(id: string, operationId: string) {
+    return this.paymentRepo.claimRefund(id, operationId);
+  }
+  finishRefund(id: string, operationId: string, review = false) {
+    return this.paymentRepo.finishRefund(id, operationId, review);
+  }
+  reconcileRefunds(
+    pi: string,
+    snapshot: (row: PaymentEntity) => Promise<Partial<PaymentEntity>>,
+  ) {
+    return this.paymentRepo.reconcileRefunds(pi, snapshot);
+  }
+  getByCharge(id: string) {
+    return this.paymentRepo.getByCharge(id);
+  }
+  async listScoped(
+    scope: {
+      userId?: string;
+      providerId?: string;
+      serviceId?: string;
+      id?: string;
+    },
+    limit = 20,
+    offset = 0,
+  ) {
+    const result = await this.paymentRepo.listScoped(scope, limit, offset);
+    return {
+      ...result,
+      data: result.data.map((p) => {
+        // Do not expose financial operation tokens or sensitive Stripe identifiers.
+        const {
+          refundOperationId,
+          paymentIntent,
+          chargeId,
+          stripeTransferId,
+          stripePayoutIntentId,
+          payoutBatchId,
+          paymentMethod,
+          receiptUrl,
+          last4,
+          plannedPayoutAmount,
+          ...safe
+        } = p;
+        return { ...safe, refundEligibility: refundEligibility(p) };
+      }),
+    };
   }
 }
 
