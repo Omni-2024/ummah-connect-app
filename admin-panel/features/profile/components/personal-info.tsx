@@ -43,27 +43,25 @@ export function PersonalInfo() {
     sameGenderAllow: false,
   });
 
-  // ---------------------------------------------
-  // INIT FORM DATA
-  // ---------------------------------------------
+
   useEffect(() => {
     if (profile) {
       setFormData({
-        name: profile.name,
-        country: profile.country,
-        languages: Array.isArray(profile.languages) ? profile.languages : [],
-        bio: profile.bio,
-        contactNumber: profile.contactNumber,
-        email: profile.email,
-        gender: profile.gender,
-        sameGenderAllow: profile.sameGenderAllow,
+        name: profile.name ?? "",
+        country: profile.country ?? "",
+        languages: Array.isArray(profile.languages)
+            ? profile.languages
+            : [],
+        bio: profile.bio ?? "",
+        contactNumber: profile.contactNumber ?? "",
+        email: profile.email ?? "",
+        gender: profile.gender ?? Gender.MALE,
+        sameGenderAllow: profile.sameGenderAllow ?? false,
       });
     }
   }, [profile]);
 
-  // ---------------------------------------------
-  // FORM VALIDATION (REQUIRED FIELDS)
-  // ---------------------------------------------
+
   const isFormValid = () => {
     if (!formData.name.trim()) return false;
     if (!formData.country) return false;
@@ -74,9 +72,7 @@ export function PersonalInfo() {
     return true;
   };
 
-  // ---------------------------------------------
-  // SAVE HANDLER
-  // ---------------------------------------------
+
   const handleSave = async () => {
     if (!profile) return;
 
@@ -109,9 +105,7 @@ export function PersonalInfo() {
     }
   };
 
-  // ---------------------------------------------
-  // TOGGLE SAME GENDER (LOCAL ONLY)
-  // ---------------------------------------------
+
   const handleToggleSameGender = () => {
     if (!isEditing) return;
     setFormData((prev) => ({
